@@ -1,309 +1,221 @@
-"""BLE client tests (ble_client.py)."""
+"""BLE client tests: counter handling, opening the gate and reading the device."""
+
+from __future__ import annotations
 
 import asyncio
-import struct
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from custom_components.onecontrol_ble.ble_client import SoloMiniClient
-from custom_components.onecontrol_ble.protocol import (
-    NACK,
-    SecurityData,
+from custom_components.onecontrol_ble.ble_client import (
+    ProtocolError,
+    SessionRejectedError,
+    SoloMiniClient,
 )
-from tests.conftest import TEST_LTK, TEST_SESSION_ID, TEST_SESSION_KEY
+from custom_components.onecontrol_ble.protocol import (
+    CMD_ACTION,
+    CMD_SYSTEM_INFO,
+    CMD_USER,
+    STATUS_WRONG_CC,
+    build_command,
+    decrypt_response,
+    parse_mitm_log,
+    response_cc,
+)
+from tests.fake_device import FakeDevice
+
+OPEN = (CMD_ACTION, b"\x01\x00")
+SYSTEM_INFO = (
+    b"\x00" + bytes([0x6C, 0x6F, 0, 0, 0x33, 0x0A, 1, 0, 6, 0]) + bytes(4) + b"\x11\x01\x00"
+)
 
 
-def make_session_response(random_b: bytes) -> bytes:
-    return bytes([0x00, 0x0A, 0x90, 0x00]) + random_b
+def system_info(_: bytes) -> bytes:
+    return SYSTEM_INFO + b"test\x00"
 
 
-def make_open_response(cc: int) -> bytes:
-    return bytes([0x00, 0x0E, 0x01] + [0] * 9 + list(struct.pack("<H", cc)) + [0x00, 0x00])
+def no_users(_: bytes) -> bytes:
+    return b"\x02"
 
 
-class FakeBleakClient:
-    def __init__(self, responses: list[bytes]):
-        self._responses = list(responses)
-        self._notify_callback = None
-        self.written = []
+class OfficialApp:
+    """Counter handling of the Android app (ControlSecurityRequest.java, d9/j.java)."""
 
-    async def __aenter__(self):
-        return self
+    def __init__(self, device: FakeDevice, last_cc: int) -> None:
+        self.device = device
+        self.last_cc = last_cc
 
-    async def __aexit__(self, *args):
-        pass
-
-    async def start_notify(self, uuid, callback, **kwargs):
-        self._notify_callback = callback
-
-    async def write_gatt_char(self, uuid, data, response=True):
-        self.written.append(bytes(data))
-        if self._responses and self._notify_callback:
-            resp = self._responses.pop(0)
-            self._notify_callback(None, bytearray(resp))
-
-
-@pytest.fixture
-def security() -> SecurityData:
-    return SecurityData(
-        ltk=bytes.fromhex(TEST_LTK),
-        session_key=bytes.fromhex(TEST_SESSION_KEY),
-        session_id=bytes.fromhex(TEST_SESSION_ID),
-        user_id=0,
-        last_cc=0,
-    )
+    def open_gate(self) -> bool:
+        while True:
+            packet = build_command(
+                self.device.session_key,
+                self.device.session_id,
+                self.last_cc,
+                0,
+                CMD_ACTION,
+                b"\x01\x00",
+            )
+            self.last_cc += 1
+            response = self.device.process(packet)[0][2:]
+            if len(response) == 2 or response_cc(response) <= self.last_cc:
+                return False
+            self.last_cc = response_cc(response)
+            result = decrypt_response(self.device.session_key, self.device.session_id, response)
+            assert result is not None
+            if result[0] != STATUS_WRONG_CC:
+                return result[0] == 0
 
 
-def make_client(
-    security: SecurityData, responses: list[bytes]
-) -> tuple[SoloMiniClient, FakeBleakClient]:
-    fake_ble = FakeBleakClient(responses)
-    client = SoloMiniClient(
-        address="AA:BB:CC:DD:EE:FF",
-        security=security,
-        action=0,
-    )
-    return client, fake_ble
+class TestCounter:
+    async def test_only_the_command_is_sent(self, client, device):
+        """No StartSession and no probe: the app does not send them either."""
+        assert await client.open_gate() is True
+        assert device.executed == [OPEN]
+        assert len(device.written) == 1
+        assert client.security.last_cc == device.counter == 102
 
+    async def test_counter_behind_is_adopted(self, client, device):
+        device.counter = 5000
+        assert await client.open_gate() is True
+        assert device.executed == [OPEN]
+        assert len(device.written) == 2
+        assert client.security.last_cc == device.counter
 
-def security_client(security: SecurityData) -> SoloMiniClient:
-    return SoloMiniClient(
-        address="AA:BB:CC:DD:EE:FF",
-        security=security,
-        action=0,
-    )
+    async def test_counter_above_16_bits(self, client, device):
+        device.counter = 70000
+        assert await client.open_gate() is True
+        assert client.security.last_cc == device.counter > 0xFFFF
+
+    async def test_counter_ahead_is_resynced(self, client, device):
+        device.counter = 10
+        device.max_ahead = 5
+        assert await client.open_gate() is True
+        assert [cmd for cmd, _ in device.executed] == [CMD_ACTION]
+        assert client.security.last_cc == device.counter
+
+    async def test_foreign_session_is_rejected(self, client, device):
+        device.session_key = bytes(16)
+        with pytest.raises(SessionRejectedError):
+            await client.fetch_all()
+        assert client.security.last_cc == 101
+
+    async def test_foreign_session_does_not_open(self, client, device):
+        device.session_key = bytes(16)
+        assert await client.open_gate() is False
+        assert device.executed == []
+
+    async def test_app_and_ha_take_turns(self, client, device):
+        app = OfficialApp(device, last_cc=client.security.last_cc)
+        for _ in range(3):
+            assert await client.open_gate() is True
+            assert app.open_gate() is True
+        assert device.executed == [OPEN] * 6
+
+    async def test_app_works_after_many_ha_requests(self, client, device):
+        app = OfficialApp(device, last_cc=client.security.last_cc)
+        device.handlers = {CMD_SYSTEM_INFO: system_info, CMD_USER: no_users}
+        for _ in range(50):
+            await client.fetch_all()
+        assert app.open_gate() is True
+
+    async def test_change_is_reported_once_per_connection(self, client, device):
+        report = MagicMock()
+        client._on_counter_changed = report
+        device.counter = 200
+        await client.open_gate()
+        report.assert_called_once_with(device.counter)
+
+    async def test_change_is_reported_after_failure(self, client, device):
+        report = MagicMock()
+        client._on_counter_changed = report
+        device.handlers[CMD_ACTION] = lambda _: None
+        await client.open_gate()
+        report.assert_called_once_with(101)
 
 
 class TestOpenGate:
-    @pytest.mark.asyncio
-    async def test_successful_open_direct(self, security):
-        random_b = bytes(range(8))
-        session_resp = make_session_response(random_b)
-        probe_resp = make_open_response(cc=5)
-        open_resp = make_open_response(cc=6)
+    async def test_battery_is_read_from_the_response(self, client, device):
+        device.handlers[CMD_ACTION] = lambda _: b"\x00\x05\x33\x0a"
+        assert await client.open_gate() is True
+        assert client.security.battery_raw == 2611
 
-        client, fake_ble = make_client(security, [session_resp, probe_resp, open_resp])
+    @pytest.mark.parametrize("status", [0x07, 0x08, 0x01])
+    async def test_refused(self, client, device, status):
+        device.handlers[CMD_ACTION] = lambda _: bytes([status])
+        assert await client.open_gate() is False
+        assert len(device.executed) == 1
 
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ble,
-        ):
-            result = await client.open_gate()
+    async def test_unconfirmed_command_is_not_repeated(self, client, device):
+        device.handlers[CMD_ACTION] = lambda _: None
+        assert await client.open_gate() is False
+        assert device.executed == [OPEN]
 
-        assert result is True
-        assert len(fake_ble.written) == 3
-        assert fake_ble.written[0][:4] == bytes([0x00, 0x0A, 0x90, 0x02])
+    async def test_failed_disconnect_does_not_open_again(self, client, device):
+        with patch.object(FakeDevice, "__aexit__", side_effect=OSError("disconnect failed")):
+            assert await client.open_gate() is True
+        assert device.executed == [OPEN]
 
-    @pytest.mark.asyncio
-    async def test_nack_triggers_probe(self, security):
-        random_b = bytes(range(8))
-        session_resp = make_session_response(random_b)
-        nack_resp = NACK
-        probe_resp = make_open_response(cc=50)
-        open_resp = make_open_response(cc=51)
+    async def test_second_open_is_ignored(self, client, device):
+        results = await asyncio.gather(client.open_gate(), client.open_gate())
+        assert sorted(results) == [False, True]
+        assert device.executed == [OPEN]
 
-        client, fake_ble = make_client(security, [session_resp, nack_resp, probe_resp, open_resp])
+    async def test_open_waits_for_running_poll(self, client, device):
+        device.handlers = {CMD_SYSTEM_INFO: system_info, CMD_USER: no_users}
+        _, opened = await asyncio.gather(client.fetch_all(), client.open_gate())
+        assert opened is True
+        assert device.executed[-1] == OPEN
+        assert client.security.last_cc == device.counter
 
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ble,
-        ):
-            result = await client.open_gate()
-
-        assert result is True
-        assert len(fake_ble.written) == 4
-
-    @pytest.mark.asyncio
-    async def test_lock_prevents_concurrent(self, security):
-        client = SoloMiniClient(
-            address="AA:BB:CC:DD:EE:FF",
-            security=security,
-            action=0,
-        )
-
-        await client._lock.acquire()
-        try:
-            result = await client.open_gate()
-            assert result is False
-        finally:
-            client._lock.release()
-
-    @pytest.mark.asyncio
-    async def test_last_cc_updated_after_open(self, security):
-        security.last_cc = 0
-        random_b = bytes(range(8))
-        session_resp = make_session_response(random_b)
-        probe_resp = make_open_response(cc=42)
-        open_resp = make_open_response(cc=43)
-
-        client, fake_ble = make_client(security, [session_resp, probe_resp, open_resp])
-
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ble,
-        ):
-            await client.open_gate()
-
-        assert client.security.last_cc > 0
-
-    @pytest.mark.asyncio
     async def test_connection_error_retries(self, security):
-        call_count = 0
-
-        async def failing_context(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            raise OSError("BLE connection failed")
-
-        fake_ctx = MagicMock()
-        fake_ctx.__aenter__ = failing_context
-        fake_ctx.__aexit__ = AsyncMock(return_value=False)
-
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ctx,
+        connection = MagicMock()
+        connection.__aenter__ = AsyncMock(side_effect=OSError("BLE connection failed"))
+        connection.__aexit__ = AsyncMock(return_value=False)
+        client = SoloMiniClient(address="AA:BB:CC:DD:EE:FF", security=security)
+        with (
+            patch(
+                "custom_components.onecontrol_ble.ble_client.BleakClient",
+                return_value=connection,
+            ),
+            patch("asyncio.sleep", new_callable=AsyncMock),
         ):
-            with patch("asyncio.sleep", new_callable=AsyncMock):
-                result = await security_client(security).open_gate()
+            assert await client.open_gate() is False
+        assert connection.__aenter__.call_count == 3
+        assert security.last_cc == 100
 
-        assert result is False
-        assert call_count == 3
 
-    @pytest.mark.asyncio
-    async def test_cc_mismatch_retries(self, security):
-        security.last_cc = 0
-        random_b = bytes(range(8))
-        session_resp = make_session_response(random_b)
+class TestFetchAll:
+    async def test_single_connection(self, client, device):
+        device.handlers = {CMD_SYSTEM_INFO: system_info, CMD_USER: no_users}
+        data = await client.fetch_all()
+        assert data["serial"] == 28524
+        assert data["battery_raw"] == client.security.battery_raw == 2611
+        assert data["name"] == "test"
+        assert data["users"] == []
+        assert device.connections == 1
 
-        mismatch_resp = make_open_response(cc=50)
-        sid = bytes.fromhex(TEST_SESSION_ID)
-        greeting = (
-            bytes([0x00, 0x11, 0x01])
-            + sid
-            + struct.pack("<H", 2000)
-            + struct.pack("<H", 0)
-            + struct.pack("<H", 51)
-            + bytes([0x00, 0x00])
-        )
+    async def test_user_failure_keeps_system_info(self, client, device):
+        device.handlers = {CMD_SYSTEM_INFO: system_info, CMD_USER: lambda _: None}
+        data = await client.fetch_all()
+        assert data["serial"] == 28524
+        assert "users" not in data
 
-        client, fake_ble = make_client(security, [session_resp, mismatch_resp, greeting])
-
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ble,
-        ):
-            result = await client.open_gate()
-
-        assert result is True
-        assert len(fake_ble.written) == 3
-
-    @pytest.mark.asyncio
-    async def test_probe_resp_cc_none(self, security):
-        security.last_cc = 0
-        random_b = bytes(range(8))
-        session_resp = make_session_response(random_b)
-        nack = NACK
-        short_resp = bytes([0x00, 0x02])
-
-        client, fake_ble = make_client(security, [session_resp, nack, short_resp])
-
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ble,
-        ):
-            result = await client.open_gate()
-
-        assert result is False
+    async def test_bad_system_info_raises(self, client, device):
+        device.handlers[CMD_SYSTEM_INFO] = lambda _: b"\x01"
+        with pytest.raises(ProtocolError):
+            await client.fetch_all()
 
 
 class TestSetBleDevice:
-    def test_set_ble_device(self, security):
-        client = security_client(security)
+    def test_set_ble_device(self, client):
+        assert client.ble_device is None
         mock_device = MagicMock()
         client.set_ble_device(mock_device)
         assert client.ble_device is mock_device
 
-    def test_initial_ble_device_is_none(self, security):
-        client = security_client(security)
-        assert client.ble_device is None
-
-
-class TestCollectResponse:
-    @pytest.mark.asyncio
-    async def test_nack_returns_early(self, security):
-        client = security_client(security)
-        q: asyncio.Queue = asyncio.Queue()
-        await q.put(NACK)
-        result = await client._collect_response(q, 10)
-        assert result == 11
-
-    @pytest.mark.asyncio
-    async def test_greeting_updates_battery(self, security):
-        client = security_client(security)
-        sid = bytes.fromhex(TEST_SESSION_ID)
-        greeting = (
-            bytes([0x00, 0x11, 0x01])
-            + sid
-            + struct.pack("<H", 2611)
-            + struct.pack("<H", 0)
-            + struct.pack("<H", 99)
-            + bytes([0x00, 0x00])
-        )
-        q: asyncio.Queue = asyncio.Queue()
-        await q.put(greeting)
-        result = await client._collect_response(q, 10)
-        assert result == 99
-        assert client.security.battery_raw == 2611
-
-    @pytest.mark.asyncio
-    async def test_response_16b_updates_cc(self, security):
-        client = security_client(security)
-        resp = bytes([0x00, 0x0E, 0x01] + [0] * 9 + [0x32, 0x00, 0x00, 0x00])
-        q: asyncio.Queue = asyncio.Queue()
-        await q.put(resp)
-        result = await client._collect_response(q, 10)
-        assert result == 50
-
-    @pytest.mark.asyncio
-    async def test_first_packet_processed(self, security):
-        client = security_client(security)
-        resp = bytes([0x00, 0x0E, 0x01] + [0] * 9 + [0x64, 0x00, 0x00, 0x00])
-        q: asyncio.Queue = asyncio.Queue()
-        result = await client._collect_response(q, 10, first=resp)
-        assert result == 100
-
-
-class TestGetSystemInfo:
-    @pytest.mark.asyncio
-    async def test_lock_busy_returns_empty(self, security):
-        client = security_client(security)
-
-        await client._lock.acquire()
-        try:
-            with patch("asyncio.sleep", new_callable=AsyncMock):
-                result = await client.get_system_info()
-            assert result == {}
-        finally:
-            client._lock.release()
-
-    @pytest.mark.asyncio
-    async def test_exception_returns_empty(self, security):
-        client = security_client(security)
-
-        async def failing():
-            raise OSError("BLE error")
-
-        with patch.object(client, "_do_get_system_info", side_effect=failing):
-            with patch("asyncio.sleep", new_callable=AsyncMock):
-                result = await client.get_system_info()
-        assert result == {}
-
 
 class TestParseMitmLog:
     def test_parses_all_fields(self):
-        from custom_components.onecontrol_ble.protocol import parse_mitm_log
-
         log = (
             '"ltk":"AABBCCDDAABBCCDDAABBCCDDAABBCCDD"'
             '"sessionKey":"11223344112233441122334411223344"'
@@ -317,19 +229,13 @@ class TestParseMitmLog:
         assert result["last_cc"] == 42
 
     def test_empty_log(self):
-        from custom_components.onecontrol_ble.protocol import parse_mitm_log
-
         assert parse_mitm_log("") == {}
 
     def test_partial_log(self):
-        from custom_components.onecontrol_ble.protocol import parse_mitm_log
-
         result = parse_mitm_log('"ltk":"AABB"')
         assert result.get("ltk") == "AABB"
         assert "session_key" not in result
 
     def test_uppercase_output(self):
-        from custom_components.onecontrol_ble.protocol import parse_mitm_log
-
         result = parse_mitm_log('"ltk":"aabbccdd"')
         assert result["ltk"] == "AABBCCDD"

@@ -6,13 +6,30 @@ import hashlib
 import re
 import struct
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from Crypto.Cipher import AES
 
 TX_CHAR_UUID = "d973f2e1-b19e-11e2-9e96-0800200c9a66"
 RX_CHAR_UUID = "d973f2e2-b19e-11e2-9e96-0800200c9a66"
-NACK = bytes([0x00, 0x02, 0x01, 0xCE])
 CCM_TAG_LEN = 6
+# cmd (1) + status (1) + tag (6) + user id (2) + counter (4)
+MIN_RESPONSE_LEN = 14
+
+CMD_ACTION = 0x01
+CMD_USER = 0x07
+CMD_SETTINGS = 0x10
+CMD_SYSTEM_INFO = 0x14
+CMD_SECURITY = 0x90
+
+# Status codes, see ControlSecurityRequest.java and TransmitRequest.java in the app
+STATUS_OK = 0x00
+STATUS_DATE_NOT_SET = 0x07
+STATUS_UNAUTHORIZED = 0x08
+STATUS_NO_MORE_USERS = 0x0D
+STATUS_WRONG_CC = 0xCC
+STATUS_SESSION_EXPIRED = 0xCD
+STATUS_NEED_PAIRING = 0xCE
 
 
 @dataclass
@@ -36,42 +53,58 @@ def build_tlv(payload: bytes) -> bytes:
     return bytes([0x00, len(payload)]) + payload
 
 
-def build_open_command(
+def _crypto_params(session_id: bytes, cc: int, user_id: int, cmd: int) -> tuple[bytes, bytes]:
+    """Return (nonce, aad) for a packet with the given counter value."""
+    cc_bytes = struct.pack("<I", cc)
+    return session_id[:8] + cc_bytes, struct.pack("<H", user_id) + cc_bytes + bytes([cmd])
+
+
+def build_command(
     session_key: bytes,
     session_id: bytes,
     last_cc: int,
-    user_id: int = 0,
-    action: int = 0,
+    user_id: int,
+    cmd: int,
+    plaintext: bytes,
 ) -> bytes:
+    """Encrypt a command; it carries the counter value last_cc + 1."""
     cc = last_cc + 1
-    nonce = session_id[:8] + struct.pack("<I", cc)
-    aad = struct.pack("<H", user_id) + struct.pack("<I", cc) + b"\x01"
+    nonce, aad = _crypto_params(session_id, cc, user_id, cmd)
     cipher = AES.new(session_key, AES.MODE_CCM, nonce=nonce, mac_len=CCM_TAG_LEN)
     cipher.update(aad)  # type: ignore[union-attr]
-    ct, tag = cipher.encrypt_and_digest(bytes([0x01, action & 0xFF]))  # type: ignore[union-attr]
-    payload = b"\x01" + ct + tag + struct.pack("<H", user_id) + struct.pack("<I", cc)
-    return build_tlv(payload)
+    ct, tag = cipher.encrypt_and_digest(plaintext)  # type: ignore[union-attr]
+    return build_tlv(bytes([cmd]) + ct + tag + struct.pack("<H", user_id) + struct.pack("<I", cc))
 
 
-def is_nack(packet: bytes) -> bool:
-    return packet[:4] == NACK
-
-
-def extract_response_cc(packet: bytes) -> int | None:
-    if len(packet) >= 16:
-        return int.from_bytes(packet[12:14], "little")
-    return None
-
-
-def parse_greeting(packet: bytes) -> tuple[bytes, int, int, int] | None:
-    if len(packet) < 19 or packet[0] != 0x00 or packet[1] != 0x11:
+def decrypt_response(session_key: bytes, session_id: bytes, assembled: bytes) -> bytes | None:
+    """Return the plaintext ([status code][data...]), or None if it does not authenticate."""
+    if len(assembled) < MIN_RESPONSE_LEN:
         return None
-    p = packet[2:]
-    sid = p[1:9]
-    battery_raw = int.from_bytes(p[9:11], "little")
-    uid = int.from_bytes(p[11:13], "little")
-    cc = int.from_bytes(p[13:15], "little")
-    return sid, battery_raw, uid, cc
+    user_id = int.from_bytes(assembled[-6:-4], "little")
+    nonce, aad = _crypto_params(session_id, response_cc(assembled), user_id, assembled[0])
+    body = assembled[1:-6]
+    cipher = AES.new(session_key, AES.MODE_CCM, nonce=nonce, mac_len=CCM_TAG_LEN)
+    cipher.update(aad)  # type: ignore[union-attr]
+    try:
+        return cipher.decrypt_and_verify(  # type: ignore[union-attr]
+            body[:-CCM_TAG_LEN], body[-CCM_TAG_LEN:]
+        )
+    except ValueError:
+        return None
+
+
+def response_cc(assembled: bytes) -> int:
+    """Counter value carried in clear at the end of every encrypted packet."""
+    return int.from_bytes(assembled[-4:], "little")
+
+
+def is_session_error(assembled: bytes) -> bool:
+    """Unencrypted two byte answer sent when the device cannot use the session."""
+    return len(assembled) == 2 and assembled[1] in (STATUS_SESSION_EXPIRED, STATUS_NEED_PAIRING)
+
+
+def build_start_session(random_a: bytes) -> bytes:
+    return build_tlv(bytes([CMD_SECURITY, 0x02]) + random_a)
 
 
 def parse_mitm_log(log_text: str) -> dict:
@@ -86,22 +119,6 @@ def parse_mitm_log(log_text: str) -> dict:
         if m:
             result[key] = m.group(1).upper() if key != "last_cc" else int(m.group(1))
     return result
-
-
-def build_get_system_info(
-    session_key: bytes,
-    session_id: bytes,
-    last_cc: int,
-    user_id: int = 0,
-) -> bytes:
-    cc = last_cc + 1
-    nonce = session_id[:8] + struct.pack("<I", cc)
-    aad = struct.pack("<H", user_id) + struct.pack("<I", cc) + b"\x14"
-    cipher = AES.new(session_key, AES.MODE_CCM, nonce=nonce, mac_len=CCM_TAG_LEN)
-    cipher.update(aad)  # type: ignore[union-attr]
-    ct, tag = cipher.encrypt_and_digest(b"\xff")  # type: ignore[union-attr]
-    payload = b"\x14" + ct + tag + struct.pack("<H", user_id) + struct.pack("<I", cc)
-    return build_tlv(payload)
 
 
 def assemble_fragments(packets: list[bytes]) -> bytes | None:
@@ -122,30 +139,8 @@ def assemble_fragments(packets: list[bytes]) -> bytes | None:
     return b"".join(parts[i] for i in sorted(parts.keys()))
 
 
-def decrypt_system_info(
-    session_key: bytes,
-    session_id: bytes,
-    assembled: bytes,
-) -> dict | None:
-    if len(assembled) < 8:
-        return None
-    cmd = assembled[0]
-    d = assembled
-    cc = (d[-4] & 0xFF) | ((d[-3] & 0xFF) << 8) | ((d[-2] & 0xFF) << 16) | ((d[-1] & 0xFF) << 24)
-    b_arr = assembled[1:-6]
-
-    nonce = session_id[:8] + struct.pack("<I", cc)
-    aad = struct.pack("<H", 0) + struct.pack("<I", cc) + bytes([cmd])
-    ct = b_arr[:-CCM_TAG_LEN]
-    tag = b_arr[-CCM_TAG_LEN:]
-
-    try:
-        cipher = AES.new(session_key, AES.MODE_CCM, nonce=nonce, mac_len=CCM_TAG_LEN)
-        cipher.update(aad)  # type: ignore[union-attr]
-        pt = cipher.decrypt_and_verify(ct, tag)  # type: ignore[union-attr]
-    except Exception:
-        return None
-
+def parse_system_info(pt: bytes) -> dict | None:
+    """Parse a decrypted GetSystemInfo response, including its leading status code."""
     if len(pt) < 18 or pt[0] != 0:
         return None
 
@@ -159,6 +154,29 @@ def decrypt_system_info(
         "version": pt[15],
         "dst": bool(pt[16]),
         "sys_options": pt[17],
-        "name": pt[18:-1].rstrip(b"\\x00").decode("utf-8", "ignore") if len(pt) > 19 else "",
+        "name": pt[18:-1].rstrip(b"\x00").decode("utf-8", "ignore") if len(pt) > 19 else "",
     }
     return result
+
+
+def parse_opening_time(pt: bytes) -> int | None:
+    """Return the opening time in ms from a decrypted GetActionInfo response."""
+    if len(pt) < 12 or pt[0] != 0:
+        return None
+    return int.from_bytes(pt[10:12], "little")
+
+
+def parse_user(data: bytes) -> dict | None:
+    if len(data) < 22:
+        return None
+    start = int.from_bytes(data[16:20], "little")
+    return {
+        "uid": int.from_bytes(data[0:2], "little"),
+        "type": data[2],
+        "options_mask": data[5],
+        "actions_mask": data[6],
+        "day_mask": data[7],
+        "start_date": datetime.fromtimestamp(start, tz=UTC).strftime("%Y-%m-%d") if start else None,
+        "duration_h": int.from_bytes(data[20:22], "little"),
+        "name": data[22:].rstrip(b"\x00").decode("utf-8", "ignore"),
+    }

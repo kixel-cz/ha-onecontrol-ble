@@ -104,7 +104,7 @@ If your device is in factory reset state (no existing pairing), the integration 
 | 2. Test remote | Button | Send test signal to verify |
 | 3. Save remote | Button | Save the learned remote |
 | Cancel learning | Button | Cancel without saving |
-| Opening time | Number | Gate opening duration (seconds) |
+| Opening time | Number | How long the remote signal is sent, in milliseconds (read from the device). `0` is accepted; 1–99 is rejected as too short. The unit is inferred from the official app, which itself does not offer this setting |
 | Device name | Text | Set device name (max 4 chars, BLE limit) |
 | Daylight saving time | Switch | Enable/disable DST |
 
@@ -131,8 +131,10 @@ Users stored on the device can be viewed in the **Users** sensor attributes. Use
 
 | Service | Description |
 |---------|-------------|
+| `onecontrol_ble.create_own_user` | Give HA its own user and counter, see [Own user](#own-user-for-home-assistant) |
+| `onecontrol_ble.use_app_user` | Return to the user shared with the official app |
 | `onecontrol_ble.add_user` | Add a new user — returns uid and LTK in the HA log |
-| `onecontrol_ble.delete_user` | Delete a user by uid (requires server token — may not work without 1Control cloud) |
+| `onecontrol_ble.delete_user` | Delete a user by uid (not possible for users that require the device PIN — delete those in the official app) |
 | `onecontrol_ble.set_user_name` | Rename a user |
 
 > **Note:** When adding a user, the new user's LTK is logged as a WARNING in the HA log. Save it — it cannot be retrieved again.
@@ -173,8 +175,31 @@ automation:
 | Gate doesn't open | Verify the security keys — they must match the paired device |
 | Integration disconnects | Normal — SoloMini is wake-on-demand over BLE |
 | Wrong action number | Try action number 1 instead of 0 in integration settings |
-| Battery shows unknown | Trigger a gate open first — battery is read from the device greeting |
-| Sensors show unknown after restart | Wait for coordinator refresh (up to 1 hour) or trigger manually via Developer Tools |
+| Battery shows unknown | Wait for the next refresh, or run `homeassistant.update_entity` on the battery sensor |
+| Official app stops working after using HA | Both share one packet counter, see [Using the official app alongside HA](#using-the-official-app-alongside-ha) |
+| Sensors show unknown after restart | The device was out of reach; the refresh is retried every hour, or trigger it manually via Developer Tools |
+
+---
+
+## Using the official app alongside HA
+
+The device keeps a packet counter for each user. HA uses the keys of your app user, so HA and the app share one counter and each has to catch up after the other was used. Both do it automatically: the device reports its current counter and the command is sent again.
+
+To keep the counters close, HA does not start new sessions, stores the counter after every connection, and reads the sensors only every 12 hours.
+
+### Own user for Home Assistant
+
+HA can use a device user of its own. It then has its own counter, and nothing HA does affects the app.
+
+1. Open **Developer Tools → Actions** and run `onecontrol_ble.create_own_user`. Stay clear of other use of the device meanwhile; the gate does not move.
+2. The integration adds a user named `HA`, starts a session for it, and checks that the session survives a reconnect and that the user may open the gate. Only then does it switch over. If any check fails, HA keeps using the current user and the action reports the reason.
+3. Open the gate from HA, then from the app.
+
+To return to the shared user, run `onecontrol_ble.use_app_user`. The `HA` user stays on the device and is reused next time.
+
+> **Note:** The user takes one of the device's user slots. Its key is stored in the HA configuration, like the keys entered during setup. If you delete the `HA` user in the app, run `use_app_user` first.
+
+> **Note:** This was derived from the official app and tested only against a simulated device.
 
 ---
 
@@ -195,22 +220,25 @@ Reverse-engineered from `it.onecontrol.apk` v2.6.4 and iOS btsnoop captures.
 ### Communication flow
 
 ```
-1. SESSION (every connection):
+1. SESSION (only when pairing — the app never repeats it later):
    HA → device:  [00][0A][90][02][randomA_8B]        (StartSession)
    device → HA:  [00][0A][90][00][randomB_8B]
-   our_sessionID  = SHA256(randomA || randomB)[0:8]
-   our_sessionKey = SHA256(LTK || our_sessionID)[0:16]
+   sessionID  = SHA256(randomA || randomB)[0:8]
+   sessionKey = SHA256(LTK || sessionID)[0:16]
 
-2. PROBE (discover current device CC counter):
-   HA → device:  [00][0F][01][AES-CCM(our_sk,cc=1)][uid_2B][CC_4B]
-   device → HA:  [00][0E][01][...][uid_2B][current_CC_4B]
+2. COMMAND (stored session, last known counter):
+   CC      = lastCC + 1
+   nonce   = sessionID || CC as uint32 LE               (12 B)
+   aad     = [userID 2B] || [CC uint32 LE] || [cmd]     (7 B)
+   CCM_out = AES-CCM-128(sessionKey, nonce, aad, plaintext, mac_len=6)
+   packet: [00][len][cmd][CCM_out][userID_2B][CC_4B]
 
-3. OPEN (using server session key + current CC):
-   nonce   = server_sessionID || (CC+1) as uint32 LE   (12 B)
-   aad     = [userID 2B] || [(CC+1) uint32 LE] || [0x01] (7 B)
-   CCM_out = AES-CCM-128(server_sessionKey, nonce, aad,
-               plaintext=[0x01, action], mac_len=6)
-   packet: [00][0F][01][CCM_out_8B][userID_2B][CC+1_4B]
+3. RESPONSE (same encryption, carries request CC + 1):
+   plaintext = [status][data...]
+   status 00: OK — for Open the data is [counter][battery_2B]
+   status 07: device date not set, 08: user not allowed
+   status CC: wrong counter — take CC from this response and send the command again
+   unencrypted [00][02][cmd][CD|CE]: session expired / pairing needed
 
 4. TRANSMIT commands (cmd=0x01, different plaintext):
    Open:            [0x01, action]
@@ -235,7 +263,7 @@ Reverse-engineered from `it.onecontrol.apk` v2.6.4 and iOS btsnoop captures.
    AddUser:         [0x0C] → returns uid_2B + ltk_16B
 
 7. GET SYSTEM INFO (cmd=0x14):
-   Request:  [0x14][AES-CCM([0xFF])][uid_2B][CC_4B]
+   Request:  plaintext [0xFF]
    Response: fragmented packets (type 4), assembled and decrypted
    Contains: serial, battery_raw, firmware version, device name, etc.
 

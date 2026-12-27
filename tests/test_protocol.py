@@ -6,15 +6,12 @@ import hashlib
 import struct
 
 from custom_components.onecontrol_ble.protocol import (
-    NACK,
     assemble_fragments,
-    build_get_system_info,
-    build_open_command,
-    decrypt_system_info,
+    build_command,
+    decrypt_response,
     derive_session,
-    extract_response_cc,
-    is_nack,
-    parse_greeting,
+    parse_system_info,
+    response_cc,
 )
 from tests.conftest import (
     TEST_LTK,
@@ -24,7 +21,6 @@ from tests.conftest import (
     TEST_SESSION_KEY,
 )
 
-TEST_GREETING = bytes.fromhex("0011014940cabe843d90f4330a00002a000000")
 TEST_ASSEMBLED = bytes.fromhex(
     "14f481f9a38e9161bf69c43c44a5821a3ec71f8a3d59ed5f25ea03dcd152000002000000"
 )
@@ -82,7 +78,13 @@ class TestDeriveSession:
         assert sk == expected_sk
 
 
-class TestBuildOpenCommand:
+def build_open_command(
+    session_key: bytes, session_id: bytes, last_cc: int, user_id: int = 0, action: int = 0
+) -> bytes:
+    return build_command(session_key, session_id, last_cc, user_id, 0x01, bytes([0x01, action]))
+
+
+class TestBuildCommand:
     def test_length(self, security):
         pkt = build_open_command(security.session_key, security.session_id, 0, security.user_id)
         assert len(pkt) == 17  # 2B TLV header + 15B payload
@@ -120,118 +122,22 @@ class TestBuildOpenCommand:
         pkt2 = build_open_command(security.session_key, security.session_id, 0, action=1)
         assert pkt1 != pkt2
 
-    def test_action_byte_clipped_to_byte(self, security):
-        pkt1 = build_open_command(security.session_key, security.session_id, 0, action=0)
-        pkt2 = build_open_command(security.session_key, security.session_id, 0, action=256)
-        assert pkt1 == pkt2
 
+class TestDecryptResponse:
+    def test_round_trip(self, security):
+        sk, sid = security.session_key, security.session_id
+        packet = build_command(sk, sid, 70000, 3, 0x07, b"\x00data")
+        assert decrypt_response(sk, sid, packet[2:]) == b"\x00data"
 
-class TestIsNack:
-    def test_nack_detected(self):
-        assert is_nack(NACK) is True
+    def test_tampered_packet(self, security):
+        sk, sid = security.session_key, security.session_id
+        packet = bytearray(build_command(sk, sid, 1, 0, 0x07, b"\x00data")[2:])
+        packet[2] ^= 1
+        assert decrypt_response(sk, sid, bytes(packet)) is None
 
-    def test_nack_detected_with_trailing(self):
-        assert is_nack(NACK + bytes(4)) is True
-
-    def test_not_nack(self):
-        assert is_nack(bytes([0x00, 0x0E, 0x01, 0x00])) is False
-
-    def test_empty(self):
-        assert is_nack(b"") is False
-
-    def test_too_short(self):
-        assert is_nack(bytes([0x00, 0x02])) is False
-
-
-class TestExtractResponseCc:
-    def test_extracts_cc(self):
-        pkt = bytes([0x00, 0x0E, 0x01] + [0] * 9 + [0x35, 0x02, 0x00, 0x00])
-        assert extract_response_cc(pkt) == 0x0235
-
-    def test_cc_zero(self):
-        pkt = bytes(16)
-        assert extract_response_cc(pkt) == 0
-
-    def test_too_short(self):
-        assert extract_response_cc(bytes(4)) is None
-
-    def test_exactly_16_bytes(self):
-        pkt = bytes([0] * 12 + [0x01, 0x00, 0x00, 0x00])
-        assert extract_response_cc(pkt) == 1
-
-
-class TestParseGreeting:
-    def test_valid_greeting(self):
-        result = parse_greeting(TEST_GREETING)
-        assert result is not None
-        sid, battery_raw, uid, cc = result
-        assert sid == bytes.fromhex(TEST_SESSION_ID)
-        assert battery_raw == 2611
-        assert uid == 0
-        assert cc == 42
-
-    def test_wrong_type_byte(self):
-        bad = bytes([0x00, 0x12]) + TEST_GREETING[2:]
-        assert parse_greeting(bad) is None
-
-    def test_wrong_first_byte(self):
-        bad = bytes([0x01]) + TEST_GREETING[1:]
-        assert parse_greeting(bad) is None
-
-    def test_too_short(self):
-        assert parse_greeting(bytes(10)) is None
-
-    def test_empty(self):
-        assert parse_greeting(b"") is None
-
-    def test_different_battery(self):
-        sid = bytes.fromhex(TEST_SESSION_ID)
-        greeting = (
-            bytes([0x00, 0x11, 0x01])
-            + sid
-            + struct.pack("<H", 3200)
-            + struct.pack("<H", 0)
-            + struct.pack("<H", 100)
-            + bytes([0x00, 0x00])
-        )
-        result = parse_greeting(greeting)
-        assert result is not None
-        _, battery_raw, _, cc = result
-        assert battery_raw == 3200
-        assert cc == 100
-
-
-class TestBuildGetSystemInfo:
-    def test_length(self):
-        pkt = build_get_system_info(
-            bytes.fromhex(TEST_SESSION_KEY),
-            bytes.fromhex(TEST_SESSION_ID),
-            0,
-        )
-        assert len(pkt) == 16
-
-    def test_tlv_header(self):
-        pkt = build_get_system_info(
-            bytes.fromhex(TEST_SESSION_KEY),
-            bytes.fromhex(TEST_SESSION_ID),
-            0,
-        )
-        assert pkt[0] == 0x00
-        assert pkt[2] == 0x14  # cmd byte
-
-    def test_different_cc_different_packet(self):
-        sk = bytes.fromhex(TEST_SESSION_KEY)
-        sid = bytes.fromhex(TEST_SESSION_ID)
-        pkt1 = build_get_system_info(sk, sid, 0)
-        pkt2 = build_get_system_info(sk, sid, 1)
-        assert pkt1 != pkt2
-
-    def test_cc_in_packet(self):
-        sk = bytes.fromhex(TEST_SESSION_KEY)
-        sid = bytes.fromhex(TEST_SESSION_ID)
-        pkt = build_get_system_info(sk, sid, 41)
-        cc_in_pkt = int.from_bytes(pkt[12:16], "little")
-        assert cc_in_pkt == 42  # last_cc + 1
+    def test_counter_uses_all_four_bytes(self, security):
+        packet = build_command(security.session_key, security.session_id, 70000, 0, 1, b"\x00")
+        assert response_cc(packet) == 70001
 
 
 class TestAssembleFragments:
@@ -263,6 +169,11 @@ class TestAssembleFragments:
         frag2 = bytes([0x40, 0x06, 0x03, 0x02]) + b"ef"
         result = assemble_fragments([frag0, b"", frag1, frag2])
         assert result == b"abcdef"
+
+
+def decrypt_system_info(session_key: bytes, session_id: bytes, assembled: bytes) -> dict | None:
+    plaintext = decrypt_response(session_key, session_id, assembled)
+    return parse_system_info(plaintext) if plaintext is not None else None
 
 
 class TestDecryptSystemInfo:
@@ -311,3 +222,6 @@ class TestDecryptSystemInfo:
         ct, tag = c.encrypt_and_digest(pt)
         assembled = bytes([0x14]) + ct + tag + bytes([0, 0]) + struct.pack("<I", resp_cc)
         assert decrypt_system_info(sk, sid, assembled) is None
+
+    def test_name_keeps_x_and_zero(self):
+        assert parse_system_info(bytes(18) + b"Box0\x00")["name"] == "Box0"

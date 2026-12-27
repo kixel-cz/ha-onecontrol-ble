@@ -15,54 +15,46 @@ from homeassistant.components.bluetooth import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .ble_client import SoloMiniClient
-from .protocol import SecurityData
+from .own_user import async_create_own_user, async_use_app_user, security_from_data
 
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = "onecontrol_ble"
 PLATFORMS = ["button", "cover", "number", "sensor", "switch", "text"]
-SCAN_INTERVAL = timedelta(hours=1)
+# Every request moves the packet counter shared with the official app, so poll sparingly
+SCAN_INTERVAL = timedelta(hours=12)
+RETRY_INTERVAL = timedelta(hours=1)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
-    sec = SecurityData(
-        ltk=bytes.fromhex(entry.data["ltk"]),
-        session_key=bytes.fromhex(entry.data["session_key"]),
-        session_id=bytes.fromhex(entry.data["session_id"]),
-        user_id=entry.data.get("user_id", 0),
-        last_cc=entry.data.get("last_cc", 0),
-    )
-
     address = entry.data["address"]
     ble_device = async_ble_device_from_address(hass, address, connectable=True)
 
+    @callback
+    def _save_counter(last_cc: int) -> None:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, "last_cc": last_cc})
+
     client = SoloMiniClient(
         address=address,
-        security=sec,
+        security=security_from_data(entry.data),
         action=entry.data.get("action", 0),
         ble_device=ble_device,
+        on_counter_changed=_save_counter,
     )
 
     async def _fetch_all() -> dict:
-        result: dict = {}
         try:
-            system_info = await client.get_system_info()
-            result.update(system_info)
+            data = await client.fetch_all()
         except Exception as e:
-            _LOGGER.error("Failed to get system info: %s", e)
-
-        try:
-            users = await client.get_users()
-            result["users"] = users
-        except Exception as e:
-            _LOGGER.error("Failed to get users: %s", e)
-            result["users"] = []
-
-        return result
+            coordinator.update_interval = RETRY_INTERVAL
+            raise UpdateFailed(f"Failed to read the device: {e or type(e).__name__}") from e
+        coordinator.update_interval = SCAN_INTERVAL
+        return data
 
     coordinator: DataUpdateCoordinator[dict] = DataUpdateCoordinator(
         hass,
@@ -140,6 +132,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if uc:
                 await uc.async_request_refresh()
 
+    def get_entry_and_client(call: ServiceCall) -> tuple[ConfigEntry, SoloMiniClient]:
+        entry_id = call.data["config_entry_id"]
+        target = hass.config_entries.async_get_entry(entry_id)
+        c = hass.data[DOMAIN].get(entry_id)
+        if target is None or c is None:
+            raise ServiceValidationError(f"SoloMini entry {entry_id} is not loaded")
+        return target, c
+
+    async def handle_create_own_user(call: ServiceCall) -> None:
+        target, c = get_entry_and_client(call)
+        await async_create_own_user(hass, target, c)
+        await hass.data[DOMAIN][f"{target.entry_id}_coordinator"].async_request_refresh()
+
+    async def handle_use_app_user(call: ServiceCall) -> None:
+        await async_use_app_user(hass, *get_entry_and_client(call))
+
+    hass.services.async_register(DOMAIN, "create_own_user", handle_create_own_user)
+    hass.services.async_register(DOMAIN, "use_app_user", handle_use_app_user)
     hass.services.async_register(DOMAIN, "add_user", handle_add_user)
     hass.services.async_register(DOMAIN, "delete_user", handle_delete_user)
     hass.services.async_register(DOMAIN, "set_user_name", handle_set_user_name)
