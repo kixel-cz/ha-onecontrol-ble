@@ -23,7 +23,7 @@ from .own_user import async_create_own_user, async_use_app_user, security_from_d
 
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = "onecontrol_ble"
-PLATFORMS = ["button", "cover", "number", "sensor", "switch", "text"]
+PLATFORMS = ["button", "cover", "sensor", "switch", "text"]
 # Every request moves the packet counter shared with the official app, so poll sparingly
 SCAN_INTERVAL = timedelta(hours=12)
 RETRY_INTERVAL = timedelta(hours=1)

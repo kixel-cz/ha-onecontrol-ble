@@ -37,7 +37,6 @@ from .protocol import (
     decrypt_response,
     derive_session,
     is_session_error,
-    parse_opening_time,
     parse_system_info,
     parse_user,
     response_cc,
@@ -300,7 +299,7 @@ class SoloMiniClient:
         return True
 
     async def fetch_all(self) -> dict[str, Any]:
-        """Read system info, opening time and users over a single connection."""
+        """Read system info and users over a single connection."""
         async with self._connect() as conn:
             info = parse_system_info(await self._request(conn, CMD_SYSTEM_INFO, b"\xff"))
             if info is None:
@@ -308,19 +307,10 @@ class SoloMiniClient:
             self.security.battery_raw = info["battery_raw"]
             _LOGGER.debug("SystemInfo: %s", info)
             try:
-                info["opening_time"] = await self._read_opening_time(conn)
-            except (ProtocolError, TimeoutError) as e:
-                _LOGGER.warning("Failed to read the opening time: %s", e or "timeout")
-            try:
                 info["users"] = await self._read_users(conn)
             except (ProtocolError, TimeoutError) as e:
                 _LOGGER.warning("Failed to read users: %s", e or "timeout")
             return info
-
-    async def _read_opening_time(self, conn: _Connection) -> int | None:
-        return parse_opening_time(
-            await self._request(conn, CMD_ACTION, bytes([0x0B, self.action & 0xFF]))
-        )
 
     async def _read_users(self, conn: _Connection) -> list[dict]:
         users: list[dict] = []
@@ -356,18 +346,6 @@ class SoloMiniClient:
         if data is None:
             return None
         return data[0] if data else 0
-
-    async def set_opening_time(self, time_ms: int) -> int:
-        """Set the opening time; return the value the device reports afterwards."""
-        plaintext = bytes([0x07, self.action & 0xFF]) + time_ms.to_bytes(2, "little")
-        async with self._connect() as conn:
-            result = await self._request(conn, CMD_ACTION, plaintext, timeout=15.0)
-            if result[0] != STATUS_OK:
-                raise ProtocolError(f"refused with status 0x{result[0]:02x}")
-            actual = await self._read_opening_time(conn)
-        if actual is None:
-            raise ProtocolError("the value was sent, but cannot be read back")
-        return actual
 
     async def pair(self) -> SecurityData | None:
         import hashlib

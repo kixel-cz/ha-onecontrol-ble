@@ -159,13 +159,6 @@ def parse_system_info(pt: bytes) -> dict | None:
     return result
 
 
-def parse_opening_time(pt: bytes) -> int | None:
-    """Return the opening time in ms from a decrypted GetActionInfo response."""
-    if len(pt) < 12 or pt[0] != 0:
-        return None
-    return int.from_bytes(pt[10:12], "little")
-
-
 def parse_user(data: bytes) -> dict | None:
     if len(data) < 22:
         return None

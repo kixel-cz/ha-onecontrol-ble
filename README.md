@@ -104,7 +104,6 @@ If your device is in factory reset state (no existing pairing), the integration 
 | 2. Test remote | Button | Send test signal to verify |
 | 3. Save remote | Button | Save the learned remote |
 | Cancel learning | Button | Cancel without saving |
-| Opening time | Number | How long the remote signal is sent, in milliseconds (read from the device). `0` is accepted; 1–99 is rejected as too short. The unit is inferred from the official app, which itself does not offer this setting |
 | Device name | Text | Set device name (max 4 chars, BLE limit) |
 | Daylight saving time | Switch | Enable/disable DST |
 

@@ -47,13 +47,13 @@ async def test_counter_is_stored_and_polling_adapts(hass: HomeAssistant, device)
     coordinator = hass.data[DOMAIN][f"{entry.entry_id}_coordinator"]
     assert coordinator.data["serial"] == 28524
     assert coordinator.update_interval == SCAN_INTERVAL
-    assert entry.data["last_cc"] == device.counter == 106
+    assert entry.data["last_cc"] == device.counter == 104
 
     device.handlers[CMD_SYSTEM_INFO] = lambda _: None
     await coordinator.async_refresh()
     assert coordinator.last_update_success is False
     assert coordinator.update_interval == RETRY_INTERVAL
-    assert entry.data["last_cc"] == 107
+    assert entry.data["last_cc"] == 105
 
     await coordinator.async_shutdown()
 
