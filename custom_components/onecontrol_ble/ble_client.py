@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from bleak import BleakClient
@@ -13,39 +16,156 @@ from bleak_retry_connector import (
     BleakClientWithServiceCache,
     establish_connection,
 )
+from cryptography.hazmat.primitives.asymmetric.ec import (
+    ECDH,
+    SECP256R1,
+    EllipticCurvePublicKey,
+    generate_private_key,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from .protocol import (
+    CMD_ACTION,
+    CMD_SECURITY,
+    CMD_SETTINGS,
+    CMD_SYSTEM_INFO,
+    CMD_USER,
+    MIN_RESPONSE_LEN,
     RX_CHAR_UUID,
+    STATUS_DATE_NOT_SET,
+    STATUS_NO_MORE_USERS,
+    STATUS_OK,
+    STATUS_UNAUTHORIZED,
+    STATUS_WRONG_CC,
     TX_CHAR_UUID,
     SecurityData,
-    build_open_command,
+    assemble_fragments,
+    build_command,
+    build_tlv,
+    decrypt_response,
     derive_session,
-    extract_response_cc,
-    is_nack,
-    parse_greeting,
+    is_session_error,
+    parse_system_info,
+    parse_user,
+    pin_response,
+    response_cc,
+    split_packet,
 )
 
 _LOGGER = logging.getLogger(__name__)
 CONNECT_TIMEOUT = 20.0
+CONNECT_SETTLE_TIME = 0.3
 RESPONSE_TIMEOUT = 8.0
+PIN_TIMEOUT = 30.0  # the app waits this long for the confirmation, too
+FRAGMENT_TIMEOUT = 2.0
+MAX_SYNC_ATTEMPTS = 3
+
+
+class ProtocolError(Exception):
+    """The device answered, but not with a usable response."""
+
+
+class SessionRejectedError(ProtocolError):
+    """The device does not accept our session (NACK), even after a counter resync."""
+
+
+class NoFreeSlotError(ProtocolError):
+    """The device cannot store another user."""
+
+
+class WrongPinError(ProtocolError):
+    """The device refused the PIN."""
+
+
+def _set_mtu(client: BleakClient) -> None:
+    try:
+        if hasattr(client, "_backend"):
+            client._backend._mtu_size = 247  # type: ignore[attr-defined]
+            _LOGGER.debug("MTU set to 247")
+    except Exception:
+        pass
+
+
+class _Connection:
+    """An open connection: writes packets and reassembles the responses."""
+
+    def __init__(self, client: BleakClient) -> None:
+        self._client = client
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self.delivered = False  # the device has received at least one packet
+
+    async def start(self) -> None:
+        await self._client.start_notify(
+            RX_CHAR_UUID, lambda _, data: self._queue.put_nowait(bytes(data))
+        )
+        await asyncio.sleep(CONNECT_SETTLE_TIME)
+
+    async def send(self, packet: bytes) -> None:
+        while not self._queue.empty():
+            self._queue.get_nowait()
+        for part in split_packet(packet):
+            await self._client.write_gatt_char(TX_CHAR_UUID, part, response=True)
+        self.delivered = True
+
+    async def receive(self, cmd: int, timeout: float) -> bytes:
+        """Return the next complete response to cmd, without the TLV header."""
+        async with asyncio.timeout(timeout) as deadline:
+            fragments: list[bytes] = []
+            while True:
+                packet = await self._queue.get()
+                _LOGGER.debug("RX: %s", packet.hex())
+                if len(packet) > 3 and packet[0] >> 4 == 4:
+                    fragments.append(packet)
+                    if len(fragments) < packet[2]:
+                        deadline.reschedule(asyncio.get_running_loop().time() + FRAGMENT_TIMEOUT)
+                        continue
+                else:
+                    fragments = [packet]
+                assembled = assemble_fragments(fragments)
+                fragments = []
+                if assembled and (assembled[0] == cmd or is_session_error(assembled)):
+                    return assembled
+                _LOGGER.debug("Ignoring unexpected packet")
 
 
 class SoloMiniClient:
+    """Client using a stored session of one device user.
+
+    The device keeps one packet counter (CC) per user, and every request and every
+    response takes one value from it. The official app may use the same user, session and
+    counter, so this client behaves exactly like the app: it does not start a new session
+    to run a command, and when the counter has moved on it adopts the device's value.
+    """
+
     def __init__(
         self,
         address: str,
         security: SecurityData,
         action: int = 0,
         ble_device: BLEDevice | None = None,
+        on_counter_changed: Callable[[int], None] | None = None,
+        lock: asyncio.Lock | None = None,
     ):
         self.address = address
         self.security = security
         self.action = action
         self.ble_device = ble_device
-        self._lock = asyncio.Lock()
+        self._on_counter_changed = on_counter_changed
+        self._lock = lock or asyncio.Lock()
+        self._opening = False
 
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         self.ble_device = ble_device
+
+    def for_user(self, security: SecurityData) -> SoloMiniClient:
+        """Return a client for another user; both never connect at the same time."""
+        return SoloMiniClient(self.address, security, self.action, self.ble_device, lock=self._lock)
+
+    async def replace_security(self, security: SecurityData) -> SecurityData:
+        """Switch to another user between connections; return the previous one."""
+        async with self._lock:
+            previous, self.security = self.security, security
+        return previous
 
     async def _get_client(self) -> BleakClient:
         if self.ble_device is not None:
@@ -57,517 +177,292 @@ class SoloMiniClient:
             )
         return BleakClient(self.address, timeout=CONNECT_TIMEOUT)
 
+    @asynccontextmanager
+    async def _connect(self) -> AsyncIterator[_Connection]:
+        """Connect exclusively, and report the counter if it moved."""
+        async with self._lock:
+            initial_cc = self.security.last_cc
+            try:
+                client = await self._get_client()
+                async with client:
+                    _LOGGER.debug("Connected to %s", self.address)
+                    _set_mtu(client)
+                    conn = _Connection(client)
+                    await conn.start()
+                    yield conn
+            finally:
+                if self.security.last_cc != initial_cc and self._on_counter_changed:
+                    self._on_counter_changed(self.security.last_cc)
+
+    async def _exchange(
+        self, conn: _Connection, cmd: int, plaintext: bytes, timeout: float
+    ) -> tuple[int, bytes]:
+        """Send one packet; return the counter value it used and the raw response."""
+        sec = self.security
+        packet = build_command(
+            sec.session_key, sec.session_id, sec.last_cc, sec.user_id, cmd, plaintext
+        )
+        sec.last_cc += 1
+        sent_cc = sec.last_cc
+        await conn.send(packet)
+        return sent_cc, await conn.receive(cmd, timeout)
+
+    async def _request(
+        self,
+        conn: _Connection,
+        cmd: int,
+        plaintext: bytes,
+        timeout: float | None = None,
+    ) -> bytes:
+        """Send a command and return its decrypted response: [status][data...].
+
+        Resending is safe here: the device did not execute a command that it answered
+        with a wrong counter status or a NACK.
+        """
+        sec = self.security
+        timeout = timeout or RESPONSE_TIMEOUT
+        resynced = False
+        for _ in range(MAX_SYNC_ATTEMPTS):
+            sent_cc, response = await self._exchange(conn, cmd, plaintext, timeout)
+
+            if is_session_error(response):
+                if resynced:
+                    raise SessionRejectedError(f"device rejected the session: {response.hex()}")
+                _LOGGER.debug("NACK on CC=%d, resyncing", sent_cc)
+                await self._resync(conn)
+                resynced = True
+                continue
+
+            if len(response) < MIN_RESPONSE_LEN:
+                raise ProtocolError(f"unexpected response: {response.hex()}")
+            device_cc = response_cc(response)
+            result = decrypt_response(sec.session_key, sec.session_id, response)
+            if result is None:
+                # Only a bare status with an unexpected counter can be a wrong counter report
+                if len(response) != MIN_RESPONSE_LEN or device_cc == sent_cc + 1:
+                    raise ProtocolError("cannot decrypt the response, check the session key")
+            sec.last_cc = device_cc
+            if result is not None and result[0] != STATUS_WRONG_CC:
+                return result
+            _LOGGER.debug("Counter moved: sent CC=%d, device is at CC=%d", sent_cc, device_cc)
+
+        raise ProtocolError("could not synchronise the packet counter")
+
+    async def _resync(self, conn: _Connection) -> None:
+        """Learn the current counter by sending a harmless request with a stale one."""
+        sec = self.security
+        previous_cc = sec.last_cc
+        sec.last_cc = 0
+        try:
+            _, response = await self._exchange(conn, CMD_SYSTEM_INFO, b"\xff", RESPONSE_TIMEOUT)
+            if is_session_error(response):
+                raise SessionRejectedError(f"device rejected the session: {response.hex()}")
+        except BaseException:
+            sec.last_cc = previous_cc
+            raise
+        sec.last_cc = response_cc(response)
+        _LOGGER.debug("Resynced from CC=%d to CC=%d", previous_cc, sec.last_cc)
+
     async def open_gate(self) -> bool:
-        if self._lock.locked():
+        if self._opening:
             _LOGGER.warning("Already in progress")
             return False
-        async with self._lock:
+        self._opening = True
+        try:
             for attempt in range(3):
                 try:
                     return await self._do_open()
+                except ProtocolError as e:
+                    _LOGGER.error("Gate not opened: %s", e)
+                    return False
                 except Exception as e:
                     _LOGGER.warning("Attempt %d failed: %s", attempt + 1, e)
                     if attempt < 2:
                         await asyncio.sleep(3)
             return False
+        finally:
+            self._opening = False
 
     async def _do_open(self) -> bool:
-        random_a = os.urandom(8)
-        q: asyncio.Queue[bytes] = asyncio.Queue()
+        conn: _Connection | None = None
+        result: bytes | None = None
+        try:
+            async with self._connect() as conn:
+                result = await self._request(conn, CMD_ACTION, bytes([0x01, self.action & 0xFF]))
+        except ProtocolError:
+            raise
+        except Exception as e:
+            if conn is None or not conn.delivered:
+                raise
+            if result is None:
+                # The gate may be moving already, and a second impulse could stop it
+                _LOGGER.warning("Gate command sent, but not confirmed: %s", e or type(e).__name__)
+                return False
+            _LOGGER.debug("Disconnecting failed: %s", e)
+        assert result is not None
 
-        client = await self._get_client()
-        async with client:
-            _LOGGER.debug("Connected to %s", self.address)
-            try:
-                if hasattr(client, "_backend"):
-                    client._backend._mtu_size = 247  # type: ignore[attr-defined]
-                    _LOGGER.debug("MTU set to 247")
-            except Exception:
-                pass
-            await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-            await asyncio.sleep(0.3)
-            while not q.empty():
-                q.get_nowait()
+        if result[0] != STATUS_OK:
+            reason = {
+                STATUS_DATE_NOT_SET: "the device clock is not set",
+                STATUS_UNAUTHORIZED: "the user is not allowed to open it",
+            }.get(result[0], "command refused")
+            _LOGGER.error("Gate not opened: %s (status 0x%02x)", reason, result[0])
+            return False
 
-            await client.write_gatt_char(
-                TX_CHAR_UUID,
-                bytes([0x00, 0x0A, 0x90, 0x02]) + random_a,
-                response=True,
-            )
-            resp = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-            _LOGGER.debug("Session: %s", resp.hex())
-            our_sid, our_sk = derive_session(self.security.ltk, random_a, resp[4:12])
-
-            current_cc = self.security.last_cc
-            _LOGGER.debug("Trying with last_cc=%d", current_cc)
-
-            pkt = build_open_command(
-                self.security.session_key,
-                self.security.session_id,
-                current_cc,
-                self.security.user_id,
-                self.action,
-            )
-            await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-
-            try:
-                r = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                _LOGGER.debug("RX: %s", r.hex())
-
-                if is_nack(r):
-                    _LOGGER.debug("NACK on last_cc=%d, probing...", current_cc)
-                    probe = build_open_command(our_sk, our_sid, 0, self.security.user_id)
-                    await client.write_gatt_char(TX_CHAR_UUID, probe, response=True)
-                    r2 = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                    resp_cc = extract_response_cc(r2)
-                    if resp_cc is None:
-                        return False
-                    _LOGGER.debug("Probe CC=%d", resp_cc)
-                    pkt2 = build_open_command(
-                        self.security.session_key,
-                        self.security.session_id,
-                        resp_cc,
-                        self.security.user_id,
-                        self.action,
-                    )
-                    await client.write_gatt_char(TX_CHAR_UUID, pkt2, response=True)
-                    new_cc = await self._collect_response(q, resp_cc)
-
-                elif len(r) == 16:
-                    resp_cc = extract_response_cc(r)
-                    if resp_cc is not None and resp_cc != current_cc + 1:
-                        _LOGGER.debug("CC mismatch, retrying with CC=%d", resp_cc)
-                        pkt3 = build_open_command(
-                            self.security.session_key,
-                            self.security.session_id,
-                            resp_cc,
-                            self.security.user_id,
-                            self.action,
-                        )
-                        await client.write_gatt_char(TX_CHAR_UUID, pkt3, response=True)
-                        new_cc = await self._collect_response(q, resp_cc)
-                    else:
-                        new_cc = await self._collect_response(q, current_cc, first=r)
-                else:
-                    new_cc = current_cc + 1
-
-            except TimeoutError:
-                new_cc = current_cc + 1
-
-            self.security.last_cc = new_cc
-            _LOGGER.info(
-                "Gate opened! last_cc=%d battery_raw=%s",
-                new_cc,
-                self.security.battery_raw,
-            )
-            return True
-
-    async def _collect_response(
-        self,
-        q: asyncio.Queue[bytes],
-        last_cc: int,
-        first: bytes | None = None,
-    ) -> int:
-        new_cc = last_cc + 1
-        packets: list[bytes] = [first] if first is not None else []
-
-        for _ in range(3):
-            try:
-                pkt = await asyncio.wait_for(q.get(), timeout=2.0)
-                packets.append(pkt)
-            except TimeoutError:
-                break
-
-        for pkt in packets:
-            _LOGGER.debug("collect RX: %s", pkt.hex())
-            if is_nack(pkt):
-                _LOGGER.warning("NACK in collect_response")
-                return new_cc
-            if len(pkt) == 19 and pkt[1] == 0x11:
-                parsed = parse_greeting(pkt)
-                if parsed:
-                    _, battery_raw, _, greeting_cc = parsed
-                    self.security.battery_raw = battery_raw
-                    new_cc = greeting_cc
-                    _LOGGER.debug(
-                        "Greeting: battery_raw=%d, CC=%d",
-                        battery_raw,
-                        greeting_cc,
-                    )
-            elif len(pkt) == 16:
-                cc_from_resp = extract_response_cc(pkt)
-                if cc_from_resp:
-                    new_cc = cc_from_resp
-
-        return new_cc
-
-    async def get_system_info(self) -> dict[str, Any]:
-        for attempt in range(3):
-            if self._lock.locked():
-                _LOGGER.debug("Lock busy, waiting... attempt %d", attempt + 1)
-                await asyncio.sleep(5)
-                continue
-            async with self._lock:
-                try:
-                    return await self._do_get_system_info()
-                except Exception as e:
-                    _LOGGER.warning("get_system_info failed: %s", e)
-                    if attempt < 2:
-                        await asyncio.sleep(10)
-        return {}
-
-    async def _do_get_system_info(self) -> dict[str, Any]:
-        from .protocol import (
-            assemble_fragments,
-            build_get_system_info,
-            decrypt_system_info,
+        if len(result) >= 4:
+            self.security.battery_raw = int.from_bytes(result[2:4], "little")
+        _LOGGER.info(
+            "Gate opened! last_cc=%d battery_raw=%s",
+            self.security.last_cc,
+            self.security.battery_raw,
         )
+        return True
 
-        random_a = os.urandom(8)
-        q: asyncio.Queue[bytes] = asyncio.Queue()
-
-        client = await self._get_client()
-        async with client:
+    async def fetch_all(self) -> dict[str, Any]:
+        """Read system info and users over a single connection."""
+        async with self._connect() as conn:
+            info = parse_system_info(await self._request(conn, CMD_SYSTEM_INFO, b"\xff"))
+            if info is None:
+                raise ProtocolError("unexpected system info response")
+            self.security.battery_raw = info["battery_raw"]
+            _LOGGER.debug("SystemInfo: %s", info)
             try:
-                if hasattr(client, "_backend"):
-                    client._backend._mtu_size = 247  # type: ignore[attr-defined]
-                    _LOGGER.debug("MTU set to 247")
-            except Exception:
-                pass
-            await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-            await asyncio.sleep(0.3)
-            while not q.empty():
-                q.get_nowait()
+                info["users"] = await self._read_users(conn)
+            except (ProtocolError, TimeoutError) as e:
+                _LOGGER.warning("Failed to read users: %s", e or "timeout")
+            return info
 
-            # StartSession
-            await client.write_gatt_char(
-                TX_CHAR_UUID,
-                bytes([0x00, 0x0A, 0x90, 0x02]) + random_a,
-                response=True,
+    async def _read_users(self, conn: _Connection) -> list[dict]:
+        users: list[dict] = []
+        while True:
+            offset = len(users)
+            result = await self._request(
+                conn, CMD_USER, bytes([0x03, offset & 0xFF, (offset >> 8) & 0xFF])
             )
-            resp = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-            our_sid, our_sk = derive_session(self.security.ltk, random_a, resp[4:12])
+            user = parse_user(result[1:]) if result[0] == STATUS_OK else None
+            if not user:
+                _LOGGER.debug("Loaded %d users", len(users))
+                return users
+            users.append(user)
 
-            # Probe
-            probe = build_open_command(our_sk, our_sid, 0, self.security.user_id)
-            await client.write_gatt_char(TX_CHAR_UUID, probe, response=True)
-            r = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-            if is_nack(r):
-                return {}
-            resp_cc = extract_response_cc(r)
-            if resp_cc is None:
-                return {}
-
-            # GetSystemInfo
-            pkt = build_get_system_info(
-                self.security.session_key,
-                self.security.session_id,
-                resp_cc,
-                self.security.user_id,
-            )
-            await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-
-            frags: list[bytes] = []
-            for _ in range(5):
-                try:
-                    rx = await asyncio.wait_for(q.get(), timeout=2.0)
-                    frags.append(rx)
-                    if (rx[0] >> 4) == 4:
-                        total = rx[2]
-                        if len(frags) >= total:
-                            break
-                    else:
-                        break
-                except TimeoutError:
-                    break
-
-            assembled = assemble_fragments(frags)
-            if not assembled:
-                return {}
-
-            info = decrypt_system_info(
-                self.security.session_key,
-                self.security.session_id,
-                assembled,
-            )
-            if info:
-                self.security.battery_raw = info["battery_raw"]
-                _LOGGER.debug("SystemInfo: %s", info)
-                return info
-            return {}
+    async def _command(
+        self, cmd: int, plaintext: bytes, timeout: float | None = None
+    ) -> bytes | None:
+        """Run one command; return its response data, or None if it failed."""
+        try:
+            async with self._connect() as conn:
+                result = await self._request(conn, cmd, plaintext, timeout)
+        except Exception as e:
+            _LOGGER.error("Command 0x%02x failed: %s", cmd, e or type(e).__name__)
+            return None
+        if result[0] != STATUS_OK:
+            _LOGGER.error("Command 0x%02x refused with status 0x%02x", cmd, result[0])
+            return None
+        return result[1:]
 
     async def clone_remote(self, action: int = 0) -> int | None:
-        return await self._do_transmit(bytes([0x02, action & 0xFF]))
-
-    async def set_opening_time(self, action: int = 0, time_s: int = 0) -> int | None:
-        return await self._do_transmit(
-            bytes([0x07, action & 0xFF, time_s & 0xFF, (time_s >> 8) & 0xFF])
-        )
-
-    async def _do_transmit(self, plaintext: bytes, timeout: float = 15.0) -> int | None:
-        try:
-            random_a = os.urandom(8)
-            q: asyncio.Queue[bytes] = asyncio.Queue()
-
-            client = await self._get_client()
-            async with client:
-                try:
-                    if hasattr(client, "_backend"):
-                        client._backend._mtu_size = 247  # type: ignore[attr-defined]
-                        _LOGGER.debug("MTU set to 247")
-                except Exception:
-                    pass
-                await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-                await asyncio.sleep(0.3)
-                while not q.empty():
-                    q.get_nowait()
-
-                # StartSession
-                await client.write_gatt_char(
-                    TX_CHAR_UUID,
-                    bytes([0x00, 0x0A, 0x90, 0x02]) + random_a,
-                    response=True,
-                )
-                resp = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                our_sid, our_sk = derive_session(self.security.ltk, random_a, resp[4:12])
-
-                # Probe
-                probe = build_open_command(our_sk, our_sid, 0, self.security.user_id)
-                await client.write_gatt_char(TX_CHAR_UUID, probe, response=True)
-                r = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                if is_nack(r):
-                    return None
-                resp_cc = extract_response_cc(r)
-                if resp_cc is None:
-                    return None
-
-                pkt = build_open_command(
-                    self.security.session_key,
-                    self.security.session_id,
-                    resp_cc,
-                    self.security.user_id,
-                    action=0,
-                )
-                import struct as _struct
-
-                from .protocol import CCM_TAG_LEN, build_tlv
-
-                cc = resp_cc + 1
-                nonce = self.security.session_id[:8] + _struct.pack("<I", cc)
-                aad = _struct.pack("<H", self.security.user_id) + _struct.pack("<I", cc) + b"\x01"
-                from Crypto.Cipher import AES as _AES
-
-                cipher = _AES.new(
-                    self.security.session_key,
-                    _AES.MODE_CCM,
-                    nonce=nonce,
-                    mac_len=CCM_TAG_LEN,
-                )
-                cipher.update(aad)
-                ct, tag = cipher.encrypt_and_digest(plaintext)
-                payload = (
-                    b"\x01"
-                    + ct
-                    + tag
-                    + _struct.pack("<H", self.security.user_id)
-                    + _struct.pack("<I", cc)
-                )
-                pkt = build_tlv(payload)
-
-                await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-
-                ack = await asyncio.wait_for(q.get(), timeout=timeout)
-                _LOGGER.debug("_do_transmit RX: %s", ack.hex())
-
-                if is_nack(ack):
-                    return None
-
-                if len(ack) >= 8:
-                    return ack[3] & 0xFF
-                return 0
-
-        except Exception as e:
-            _LOGGER.error("_do_transmit failed: %s", e)
+        """Clone a remote; return the slot it was stored in."""
+        data = await self._command(CMD_ACTION, bytes([0x02, action & 0xFF]), timeout=15.0)
+        if data is None:
             return None
+        return data[0] if data else 0
 
-    async def pair(self) -> SecurityData | None:
-        import hashlib
+    async def pair(self, pin: str) -> SecurityData:
+        """Register a new admin user using the PIN, like the app does on another phone.
 
-        from cryptography.hazmat.primitives.asymmetric.ec import (
-            ECDH,
-            SECP256R1,
-            EllipticCurvePublicNumbers,
-            generate_private_key,
+        A PIN is never tried twice: it is unknown whether the device limits the attempts.
+        """
+        private_key = generate_private_key(SECP256R1())
+        public_key = private_key.public_key().public_bytes(
+            Encoding.X962, PublicFormat.UncompressedPoint
         )
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            PublicFormat,
-        )
-
+        user: SecurityData | None = None
         try:
-            private_key = generate_private_key(SECP256R1())
-            public_key = private_key.public_key()
-            pub_bytes = public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)[1:]
-
-            q: asyncio.Queue[bytes] = asyncio.Queue()
-            client = await self._get_client()
-            async with client:
-                try:
-                    if hasattr(client, "_backend"):
-                        client._backend._mtu_size = 247  # type: ignore[attr-defined]
-                        _LOGGER.debug("MTU set to 247")
-                except Exception:
-                    pass
-                await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-                await asyncio.sleep(0.2)
-
-                pkt = bytes([0x00, 0x42, 0x90, 0x01]) + pub_bytes
-                _LOGGER.debug("TX StartPairing (%dB): %s", len(pkt), pkt.hex())
-                await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-
-                resp = await asyncio.wait_for(q.get(), timeout=10.0)
-                _LOGGER.debug("RX StartPairing (%dB): %s", len(resp), resp.hex())
-
-                if len(resp) < 66 or resp[2] != 0x90:
-                    _LOGGER.error("Unexpected pairing response: %s", resp.hex())
-                    return None
-
-                device_pub_bytes = resp[4:68]
-                x = int.from_bytes(device_pub_bytes[:32], "big")
-                y = int.from_bytes(device_pub_bytes[32:], "big")
-                device_pub = EllipticCurvePublicNumbers(x, y, SECP256R1()).public_key()
-
-                shared = private_key.exchange(ECDH(), device_pub)
+            async with self._connect() as conn:
+                device_key = await self._security_request(conn, 0x01, public_key[1:], 64)
+                shared = private_key.exchange(
+                    ECDH(),
+                    EllipticCurvePublicKey.from_encoded_point(SECP256R1(), b"\x04" + device_key),
+                )
                 ltk = hashlib.sha256(shared).digest()[:16]
-                _LOGGER.info("Pairing complete, LTK=%s", ltk.hex())
+                session_id, session_key = await self._new_session(conn, ltk)
+                challenge = await self._security_request(conn, 0x03, b"", 8)
 
-                return SecurityData(
+                await conn.send(
+                    build_tlv(bytes([CMD_SECURITY, 0x04]) + pin_response(challenge, pin))
+                )
+                response = await conn.receive(CMD_SECURITY, PIN_TIMEOUT)
+                if len(response) > 1 and response[1] == STATUS_UNAUTHORIZED:
+                    raise NoFreeSlotError("the device has no free user slot")
+                if len(response) < 4 or response[1] != STATUS_OK:
+                    raise WrongPinError(f"the device refused the PIN: {response.hex()}")
+                user = SecurityData(
                     ltk=ltk,
-                    session_key=bytes(16),
-                    session_id=bytes(8),
-                    user_id=0,
+                    session_key=session_key,
+                    session_id=session_id,
+                    user_id=int.from_bytes(response[2:4], "little"),
                 )
         except Exception as e:
-            _LOGGER.error("Pairing failed: %s", e)
-            return None
+            # The slot is taken by now, so a failed disconnect must not lose the key
+            if user is None:
+                raise
+            _LOGGER.debug("Disconnecting failed: %s", e)
+        assert user is not None
+        return user
+
+    async def _security_request(
+        self, conn: _Connection, operation: int, data: bytes, length: int
+    ) -> bytes:
+        """Run an unencrypted request and return the given number of response bytes."""
+        await conn.send(build_tlv(bytes([CMD_SECURITY, operation]) + data))
+        response = await conn.receive(CMD_SECURITY, RESPONSE_TIMEOUT)
+        if len(response) < length + 2 or response[1] != STATUS_OK:
+            raise ProtocolError(f"security request {operation} failed: {response[:2].hex()}")
+        return response[2 : length + 2]
+
+    async def _new_session(self, conn: _Connection, ltk: bytes) -> tuple[bytes, bytes]:
+        random_a = os.urandom(8)
+        return derive_session(ltk, random_a, await self._security_request(conn, 0x02, random_a, 8))
 
     async def start_scanner(self, action: int = 0) -> bool:
-        result = await self._do_transmit(bytes([0x0C, action & 0xFF]), timeout=30.0)
-        return result is not None
+        return (
+            await self._command(CMD_ACTION, bytes([0x0C, action & 0xFF]), timeout=30.0) is not None
+        )
 
     async def confirm_scanner(self, action: int = 0) -> bool:
-        result = await self._do_transmit(bytes([0x0D, action & 0xFF]))
-        return result is not None
+        return (
+            await self._command(CMD_ACTION, bytes([0x0D, action & 0xFF]), timeout=15.0) is not None
+        )
 
     async def complete_scanner(self, action: int = 0) -> bool:
-        result = await self._do_transmit(bytes([0x0E, action & 0xFF]))
-        return result is not None
+        return (
+            await self._command(CMD_ACTION, bytes([0x0E, action & 0xFF]), timeout=15.0) is not None
+        )
 
     async def undo_scanner(self, action: int = 0) -> bool:
-        result = await self._do_transmit(bytes([0x0F, action & 0xFF]))
-        return result is not None
+        return (
+            await self._command(CMD_ACTION, bytes([0x0F, action & 0xFF]), timeout=15.0) is not None
+        )
 
     async def set_device_name(self, name: str) -> bool:
-        name_bytes = name.encode("utf-8")[:4]
-        plaintext = bytes([0x02]) + name_bytes
-        result = await self._do_settings(plaintext)
-        return result is not None
+        plaintext = bytes([0x02]) + name.encode("utf-8")[:4]
+        return await self._command(CMD_SETTINGS, plaintext) is not None
 
     async def set_dst(self, enabled: bool) -> bool:
-        plaintext = bytes([0x03, 0x01 if enabled else 0x00])
-        result = await self._do_settings(plaintext)
-        return result is not None
-
-    async def _do_settings(self, plaintext: bytes) -> int | None:
-        import struct as _struct
-
-        try:
-            random_a = os.urandom(8)
-            q: asyncio.Queue[bytes] = asyncio.Queue()
-
-            client = await self._get_client()
-            async with client:
-                try:
-                    if hasattr(client, "_backend"):
-                        client._backend._mtu_size = 247  # type: ignore[attr-defined]
-                        _LOGGER.debug("MTU set to 247")
-                except Exception:
-                    pass
-                await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-                await asyncio.sleep(0.3)
-                while not q.empty():
-                    q.get_nowait()
-
-                # StartSession
-                await client.write_gatt_char(
-                    TX_CHAR_UUID,
-                    bytes([0x00, 0x0A, 0x90, 0x02]) + random_a,
-                    response=True,
-                )
-                resp = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                our_sid, our_sk = derive_session(self.security.ltk, random_a, resp[4:12])
-
-                # Probe
-                probe = build_open_command(our_sk, our_sid, 0, self.security.user_id)
-                await client.write_gatt_char(TX_CHAR_UUID, probe, response=True)
-                r = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                if is_nack(r):
-                    return None
-                resp_cc = extract_response_cc(r)
-                if resp_cc is None:
-                    return None
-
-                from Crypto.Cipher import AES as _AES
-
-                from .protocol import CCM_TAG_LEN, build_tlv
-
-                cc = resp_cc + 1
-                nonce = self.security.session_id[:8] + _struct.pack("<I", cc)
-                aad = _struct.pack("<H", self.security.user_id) + _struct.pack("<I", cc) + b"\x10"
-                cipher = _AES.new(
-                    self.security.session_key,
-                    _AES.MODE_CCM,
-                    nonce=nonce,
-                    mac_len=CCM_TAG_LEN,
-                )
-                cipher.update(aad)
-                ct, tag = cipher.encrypt_and_digest(plaintext)
-                payload = (
-                    b"\x10"
-                    + ct
-                    + tag
-                    + _struct.pack("<H", self.security.user_id)
-                    + _struct.pack("<I", cc)
-                )
-                pkt = build_tlv(payload)
-                await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-
-                ack = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                _LOGGER.debug("_do_settings RX: %s", ack.hex())
-                if is_nack(ack):
-                    return None
-                if len(ack) >= 4:
-                    return ack[3] & 0xFF
-                return 0
-
-        except Exception as e:
-            _LOGGER.error("_do_settings failed: %s", e)
-            return None
+        return await self._command(CMD_SETTINGS, bytes([0x03, int(enabled)])) is not None
 
     async def get_users_count(self) -> int | None:
-        result = await self._do_user_cmd(bytes([0x02]))
+        result = await self._command(CMD_USER, bytes([0x02]))
         if result and len(result) >= 2:
             return int.from_bytes(result[:2], "little")
         return None
 
     async def get_user(self, uid: int) -> dict | None:
-        result = await self._do_user_cmd(bytes([0x01, uid & 0xFF, (uid >> 8) & 0xFF]))
-        if result:
-            return self._parse_user(result)
-        return None
+        result = await self._command(CMD_USER, bytes([0x01, uid & 0xFF, (uid >> 8) & 0xFF]))
+        return parse_user(result) if result else None
 
     async def list_users(self, offset: int = 0) -> list[dict]:
-        result = await self._do_user_cmd(bytes([0x03, offset & 0xFF, (offset >> 8) & 0xFF]))
+        result = await self._command(CMD_USER, bytes([0x03, offset & 0xFF, (offset >> 8) & 0xFF]))
         if not result:
             return []
 
@@ -581,287 +476,50 @@ class SoloMiniClient:
             pos += 2
         return users
 
-    def _parse_user(self, bArr: bytes) -> dict:
-        if len(bArr) < 22:
-            return {}
-        return {
-            "uid": int.from_bytes(bArr[0:2], "little"),
-            "type": bArr[2],
-            "id_token": int.from_bytes(bArr[3:5], "little"),
-            "options_mask": bArr[5],
-            "actions_mask": bArr[6],
-            "day_mask": bArr[7],
-            "start_date": int.from_bytes(bArr[16:20], "little"),
-            "duration_hours": int.from_bytes(bArr[20:22], "little"),
-            "name": bArr[22:-1].decode("utf-8", "ignore") if len(bArr) > 23 else "",
-        }
-
-    async def _do_user_cmd(self, plaintext: bytes) -> bytes | None:
-        import struct as _struct
-
+    async def create_user(self) -> SecurityData:
+        """Add a user and return its key; it has no session yet."""
+        user: SecurityData | None = None
         try:
-            random_a = os.urandom(8)
-            q: asyncio.Queue[bytes] = asyncio.Queue()
-
-            client = await self._get_client()
-            async with client:
-                try:
-                    if hasattr(client, "_backend"):
-                        client._backend._mtu_size = 247  # type: ignore[attr-defined]
-                        _LOGGER.debug("MTU set to 247")
-                except Exception:
-                    pass
-                await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-                await asyncio.sleep(0.3)
-                while not q.empty():
-                    q.get_nowait()
-
-                # StartSession
-                await client.write_gatt_char(
-                    TX_CHAR_UUID,
-                    bytes([0x00, 0x0A, 0x90, 0x02]) + random_a,
-                    response=True,
+            async with self._connect() as conn:
+                result = await self._request(conn, CMD_USER, bytes([0x0C]))
+                if result[0] == STATUS_NO_MORE_USERS:
+                    raise NoFreeSlotError("the device has no free user slot")
+                if result[0] != STATUS_OK or len(result) < 19:
+                    raise ProtocolError(f"adding a user failed with status 0x{result[0]:02x}")
+                user = SecurityData(
+                    ltk=result[3:19],
+                    session_key=bytes(16),
+                    session_id=bytes(8),
+                    user_id=int.from_bytes(result[1:3], "little"),
                 )
-                resp = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                our_sid, our_sk = derive_session(self.security.ltk, random_a, resp[4:12])
-
-                # Probe
-                probe = build_open_command(our_sk, our_sid, 0, self.security.user_id)
-                await client.write_gatt_char(TX_CHAR_UUID, probe, response=True)
-                r = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-                if is_nack(r):
-                    return None
-                resp_cc = extract_response_cc(r)
-                if resp_cc is None:
-                    return None
-
-                # User cmd (cmd=0x07)
-                from Crypto.Cipher import AES as _AES
-
-                from .protocol import CCM_TAG_LEN, build_tlv
-
-                cc = resp_cc + 1
-                nonce = self.security.session_id[:8] + _struct.pack("<I", cc)
-                aad = _struct.pack("<H", self.security.user_id) + _struct.pack("<I", cc) + b"\x07"
-                cipher = _AES.new(
-                    self.security.session_key,
-                    _AES.MODE_CCM,
-                    nonce=nonce,
-                    mac_len=CCM_TAG_LEN,
-                )
-                cipher.update(aad)
-                ct, tag = cipher.encrypt_and_digest(plaintext)
-                payload = (
-                    b"\x07"
-                    + ct
-                    + tag
-                    + _struct.pack("<H", self.security.user_id)
-                    + _struct.pack("<I", cc)
-                )
-                pkt = build_tlv(payload)
-                await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-
-                frags: list[bytes] = []
-                for _ in range(5):
-                    try:
-                        rx = await asyncio.wait_for(q.get(), timeout=2.0)
-                        frags.append(rx)
-                        if (rx[0] >> 4) == 4:
-                            total = rx[2]
-                            if len(frags) >= total:
-                                break
-                        else:
-                            break
-                    except TimeoutError:
-                        break
-
-                from .protocol import assemble_fragments as af
-
-                assembled = af(frags)
-                if not assembled:
-                    return None
-
-                d = assembled
-                cc_r = (
-                    (d[-4] & 0xFF)
-                    | ((d[-3] & 0xFF) << 8)
-                    | ((d[-2] & 0xFF) << 16)
-                    | ((d[-1] & 0xFF) << 24)
-                )
-                b_arr = assembled[1:-6]
-                cmd = assembled[0]
-                nonce2 = self.security.session_id[:8] + _struct.pack("<I", cc_r)
-                aad2 = _struct.pack("<H", 0) + _struct.pack("<I", cc_r) + bytes([cmd])
-                try:
-                    c2 = _AES.new(
-                        self.security.session_key,
-                        _AES.MODE_CCM,
-                        nonce=nonce2,
-                        mac_len=CCM_TAG_LEN,
-                    )
-                    c2.update(aad2)
-                    pt = c2.decrypt_and_verify(b_arr[:-CCM_TAG_LEN], b_arr[-CCM_TAG_LEN:])
-                    if pt[0] != 0:  # response code
-                        return None
-                    return pt[1:]
-                except Exception:
-                    return None
-
         except Exception as e:
-            _LOGGER.error("_do_user_cmd failed: %s", e)
-            return None
+            # The device never reveals the key again, so a failed disconnect must not lose it
+            if user is None:
+                raise
+            _LOGGER.debug("Disconnecting failed: %s", e)
+        assert user is not None
+        return user
 
-    async def get_users(self) -> list[dict]:
-        try:
-            return await self._do_get_users()
-        except Exception as e:
-            _LOGGER.error("get_users failed: %s", e)
-            return []
+    async def start_session(self) -> None:
+        """Start a session for this user and verify that it outlives the connection."""
+        sec = self.security
+        async with self._connect() as conn:
+            sec.session_id, sec.session_key = await self._new_session(conn, sec.ltk)
+            sec.last_cc = 0
+            await self._verify_session(conn)
+        await self.verify_session()
 
-    async def _do_get_users(self) -> list[dict]:
-        import struct as _struct
+    async def verify_session(self) -> None:
+        """Check over a new connection that the device accepts the session."""
+        async with self._connect() as conn:
+            await self._verify_session(conn)
 
-        from Crypto.Cipher import AES as _AES
-
-        from .protocol import CCM_TAG_LEN, assemble_fragments, build_tlv
-
-        def build_user_cmd(last_cc: int, plaintext: bytes) -> bytes:
-            cc = last_cc + 1
-            nonce = self.security.session_id[:8] + _struct.pack("<I", cc)
-            aad = _struct.pack("<H", self.security.user_id) + _struct.pack("<I", cc) + b"\x07"
-            cipher = _AES.new(
-                self.security.session_key,
-                _AES.MODE_CCM,
-                nonce=nonce,
-                mac_len=CCM_TAG_LEN,
-            )
-            cipher.update(aad)
-            ct, tag = cipher.encrypt_and_digest(plaintext)
-            payload = (
-                b"\x07"
-                + ct
-                + tag
-                + _struct.pack("<H", self.security.user_id)
-                + _struct.pack("<I", cc)
-            )
-            return build_tlv(payload)
-
-        def decrypt_user_response(assembled: bytes) -> tuple[int, bytes, int]:
-            d = assembled
-            cc = (
-                (d[-4] & 0xFF)
-                | ((d[-3] & 0xFF) << 8)
-                | ((d[-2] & 0xFF) << 16)
-                | ((d[-1] & 0xFF) << 24)
-            )
-            b_arr = assembled[1:-6]
-            cmd = assembled[0]
-            nonce = self.security.session_id[:8] + _struct.pack("<I", cc)
-            aad = _struct.pack("<H", 0) + _struct.pack("<I", cc) + bytes([cmd])
-            cipher = _AES.new(
-                self.security.session_key,
-                _AES.MODE_CCM,
-                nonce=nonce,
-                mac_len=CCM_TAG_LEN,
-            )
-            cipher.update(aad)
-            pt = cipher.decrypt_and_verify(b_arr[:-CCM_TAG_LEN], b_arr[-CCM_TAG_LEN:])
-            return pt[0], pt[1:], cc
-
-        def parse_user(bArr: bytes) -> dict:
-            if len(bArr) < 22:
-                return {}
-            import datetime
-
-            start = int.from_bytes(bArr[16:20], "little")
-            return {
-                "uid": int.from_bytes(bArr[0:2], "little"),
-                "type": bArr[2],
-                "options_mask": bArr[5],
-                "actions_mask": bArr[6],
-                "day_mask": bArr[7],
-                "start_date": datetime.datetime.fromtimestamp(start, tz=datetime.UTC).strftime(
-                    "%Y-%m-%d"
-                )
-                if start
-                else None,
-                "duration_h": int.from_bytes(bArr[20:22], "little"),
-                "name": bArr[22:].rstrip(b"\x00").decode("utf-8", "ignore"),
-            }
-
-        random_a = os.urandom(8)
-        q: asyncio.Queue[bytes] = asyncio.Queue()
-
-        client = await self._get_client()
-        async with client:
-            try:
-                if hasattr(client, "_backend"):
-                    client._backend._mtu_size = 247  # type: ignore[attr-defined]
-                    _LOGGER.debug("MTU set to 247")
-            except Exception:
-                pass
-            await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-            await asyncio.sleep(0.3)
-            while not q.empty():
-                q.get_nowait()
-
-            # StartSession
-            await client.write_gatt_char(
-                TX_CHAR_UUID,
-                bytes([0x00, 0x0A, 0x90, 0x02]) + random_a,
-                response=True,
-            )
-            resp = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-            our_sid, our_sk = derive_session(self.security.ltk, random_a, resp[4:12])
-
-            # Probe
-            probe = build_open_command(our_sk, our_sid, 0, self.security.user_id)
-            await client.write_gatt_char(TX_CHAR_UUID, probe, response=True)
-            r = await asyncio.wait_for(q.get(), timeout=RESPONSE_TIMEOUT)
-            if is_nack(r):
-                return []
-            resp_cc = extract_response_cc(r)
-            if resp_cc is None:
-                return []
-
-            async def send_and_recv(last_cc: int, plaintext: bytes) -> tuple[int, bytes, int]:
-                pkt = build_user_cmd(last_cc, plaintext)
-                await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-                frags: list[bytes] = []
-                for _ in range(5):
-                    try:
-                        rx = await asyncio.wait_for(q.get(), timeout=2.0)
-                        frags.append(rx)
-                        if (rx[0] >> 4) == 4:
-                            if len(frags) >= rx[2]:
-                                break
-                        else:
-                            break
-                    except TimeoutError:
-                        break
-                assembled = assemble_fragments(frags)
-                if not assembled:
-                    return -1, b"", last_cc + 1
-                return decrypt_user_response(assembled)
-
-            users: list[dict] = []
-            offset = 0
-            while True:
-                rc, payload, resp_cc = await send_and_recv(
-                    resp_cc, bytes([0x03, offset & 0xFF, (offset >> 8) & 0xFF])
-                )
-                if rc != 0 or not payload:
-                    break
-                user = parse_user(payload)
-                if user:
-                    users.append(user)
-                offset += 1
-
-            _LOGGER.debug("Loaded %d users", len(users))
-            return users
+    async def _verify_session(self, conn: _Connection) -> None:
+        if parse_system_info(await self._request(conn, CMD_SYSTEM_INFO, b"\xff")) is None:
+            raise ProtocolError("the new session cannot read the device")
 
     async def add_user(self) -> dict | None:
-        result = await self._do_user_cmd(bytes([0x0C]))
+        result = await self._command(CMD_USER, bytes([0x0C]))
         if result and len(result) >= 18:
             uid = int.from_bytes(result[0:2], "little")
             ltk = result[2:18].hex().upper()
@@ -870,11 +528,12 @@ class SoloMiniClient:
         return None
 
     async def delete_user(self, uid: int) -> bool:
-        result = await self._do_user_cmd(bytes([0x06, uid & 0xFF, (uid >> 8) & 0xFF]))
+        result = await self._command(CMD_USER, bytes([0x06, uid & 0xFF, (uid >> 8) & 0xFF]))
+        if result:  # a challenge to be answered with the device PIN, nothing was deleted
+            _LOGGER.error("Deleting user %d requires the PIN, use the official app", uid)
+            return False
         return result is not None
 
     async def set_user_name(self, uid: int, name: str) -> bool:
-        name_bytes = name.encode("utf-8")[:4]
-        plaintext = bytes([0x04, uid & 0xFF, (uid >> 8) & 0xFF]) + name_bytes
-        result = await self._do_user_cmd(plaintext)
-        return result is not None
+        plaintext = bytes([0x04, uid & 0xFF, (uid >> 8) & 0xFF]) + name.encode("utf-8")[:4]
+        return await self._command(CMD_USER, plaintext) is not None

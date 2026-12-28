@@ -1,3 +1,27 @@
+create_own_user:
+  name: Create own user for Home Assistant
+  description: Adds a user named "HA" to the device, verifies it and switches Home Assistant to it, so that it no longer shares a packet counter with the official app. Takes one of the user slots of the device. The gate is not opened.
+  fields:
+    config_entry_id:
+      name: Integration entry
+      description: The SoloMini integration entry ID
+      required: true
+      selector:
+        config_entry:
+          integration: onecontrol_ble
+
+use_app_user:
+  name: Use the user of the official app
+  description: Switches Home Assistant back to the user shared with the official app. The own user stays on the device and is reused by "Create own user".
+  fields:
+    config_entry_id:
+      name: Integration entry
+      description: The SoloMini integration entry ID
+      required: true
+      selector:
+        config_entry:
+          integration: onecontrol_ble
+
 add_user:
   name: Add user
   description: Add a new user to the SoloMini device. Returns the new user ID and LTK key in the HA log.

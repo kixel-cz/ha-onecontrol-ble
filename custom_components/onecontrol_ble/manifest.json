@@ -18,5 +18,5 @@
     "bleak-retry-connector>=3.0.0",
     "pycryptodome>=3.19.0"
   ],
-  "version": "1.0.0"
+  "version": "0.40.0b1"
 }

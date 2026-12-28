@@ -1,200 +1,94 @@
-"""Pairing tests via ECDH (ble_client.pair())."""
+"""Tests for pairing with the device PIN."""
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from custom_components.onecontrol_ble.ble_client import SoloMiniClient
-from custom_components.onecontrol_ble.protocol import SecurityData
+from custom_components.onecontrol_ble.ble_client import (
+    NoFreeSlotError,
+    ProtocolError,
+    SoloMiniClient,
+    WrongPinError,
+)
+from custom_components.onecontrol_ble.protocol import (
+    CMD_SYSTEM_INFO,
+    SecurityData,
+    assemble_fragments,
+    build_tlv,
+    pin_response,
+    split_packet,
+)
+from tests.fake_device import FakeDevice
+from tests.test_ble_client import OfficialApp, system_info
 
 
-def make_dummy_security() -> SecurityData:
-    return SecurityData(
-        ltk=bytes(16),
-        session_key=bytes(16),
-        session_id=bytes(8),
-    )
+@pytest.fixture
+def unpaired(client, device) -> SoloMiniClient:
+    device.handlers[CMD_SYSTEM_INFO] = system_info
+    return client.for_user(SecurityData(bytes(16), bytes(16), bytes(8)))
 
 
-def make_device_pubkey_response(device_pub_bytes: bytes) -> bytes:
-    # [00][42][90][00][device_pubkey_64B]
-    return bytes([0x00, 0x42, 0x90, 0x00]) + device_pub_bytes
+async def test_pairs_as_a_new_user(unpaired, device: FakeDevice):
+    app = OfficialApp(device, last_cc=device.counter)
+    app_counter = device.counter
+    user = await unpaired.pair(device.pin)
+    assert user.user_id == 1
+    assert (user.ltk, user.session_key) == (device.users[1].ltk, device.users[1].session_key)
+    assert device.connections == 1
+
+    client = unpaired.for_user(user)
+    await client.verify_session()
+    assert await client.open_gate() is True
+    assert device.executed_by == [1, 1]
+    assert device.counter == app_counter
+    assert app.open_gate() is True
 
 
-class FakePairingClient:
-    def __init__(self, device_pub_bytes: bytes):
-        self._device_pub = device_pub_bytes
-        self._notify_callback = None
-        self.written = []
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        pass
-
-    async def start_notify(self, uuid, callback, **kwargs):
-        self._notify_callback = callback
-
-    async def write_gatt_char(self, uuid, data, response=True):
-        self.written.append(bytes(data))
-        if self._notify_callback:
-            resp = make_device_pubkey_response(self._device_pub)
-            self._notify_callback(None, bytearray(resp))
+async def test_wrong_pin_is_tried_once(unpaired, device):
+    with pytest.raises(WrongPinError):
+        await unpaired.pair("99999999")
+    assert device.pin_attempts == 1
+    assert len(device.users) == 1
 
 
-class TestPairing:
-    @pytest.mark.asyncio
-    async def test_pair_returns_security_data(self):
-        from cryptography.hazmat.primitives.asymmetric.ec import (
-            SECP256R1,
-            generate_private_key,
-        )
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            PublicFormat,
-        )
+async def test_no_free_slot(unpaired, device):
+    device.max_users = 1
+    with pytest.raises(NoFreeSlotError):
+        await unpaired.pair(device.pin)
 
-        device_private = generate_private_key(SECP256R1())
-        device_public = device_private.public_key()
-        device_pub_bytes = device_public.public_bytes(
-            Encoding.X962, PublicFormat.UncompressedPoint
-        )[1:]
 
-        fake_ble = FakePairingClient(device_pub_bytes)
-        client = SoloMiniClient(
-            address="AA:BB:CC:DD:EE:FF",
-            security=make_dummy_security(),
-        )
+async def test_refused_before_the_pin(unpaired, device):
+    with patch.object(FakeDevice, "_security", return_value=b"\x01"), pytest.raises(ProtocolError):
+        await unpaired.pair(device.pin)
+    assert device.pin_attempts == 0
 
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ble,
-        ):
-            result = await client.pair()
 
-        assert result is not None
-        assert len(result.ltk) == 16
-        assert result.ltk != bytes(16)
+async def test_key_survives_failed_disconnect(unpaired, device):
+    original = FakeDevice.__aexit__
 
-    @pytest.mark.asyncio
-    async def test_pair_sends_correct_packet(self):
-        from cryptography.hazmat.primitives.asymmetric.ec import (
-            SECP256R1,
-            generate_private_key,
-        )
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            PublicFormat,
-        )
+    async def disconnect(self, *args):
+        await original(self, *args)
+        raise OSError("disconnect failed")
 
-        device_private = generate_private_key(SECP256R1())
-        device_pub_bytes = device_private.public_key().public_bytes(
-            Encoding.X962, PublicFormat.UncompressedPoint
-        )[1:]
+    with patch.object(FakeDevice, "__aexit__", disconnect):
+        user = await unpaired.pair(device.pin)
+    assert user.ltk == device.users[1].ltk
 
-        fake_ble = FakePairingClient(device_pub_bytes)
-        client = SoloMiniClient(
-            address="AA:BB:CC:DD:EE:FF",
-            security=make_dummy_security(),
-        )
 
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ble,
-        ):
-            await client.pair()
+def test_pin_response_uses_little_endian_pin():
+    # SHA256(00..07 || 4e 61 bc 00), PIN 12345678 = 0x00BC614E
+    import hashlib
 
-        assert len(fake_ble.written) == 1
-        pkt = fake_ble.written[0]
-        # [00][42][90][01][pubkey_64B] = 68B
-        assert len(pkt) == 68
-        assert pkt[0] == 0x00
-        assert pkt[1] == 0x42
-        assert pkt[2] == 0x90
-        assert pkt[3] == 0x01
+    expected = hashlib.sha256(bytes(range(8)) + bytes.fromhex("4e61bc00")).digest()
+    assert pin_response(bytes(range(8)), "12345678") == expected
 
-    @pytest.mark.asyncio
-    async def test_pair_invalid_response_returns_none(self):
 
-        class BadResponseClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-            async def start_notify(self, uuid, cb, **kw):
-                self._cb = cb
-
-            async def write_gatt_char(self, uuid, data, response=True):
-                self._cb(None, bytearray(bytes([0x00, 0x04, 0x90, 0x00])))
-
-        client = SoloMiniClient(
-            address="AA:BB:CC:DD:EE:FF",
-            security=make_dummy_security(),
-        )
-
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=BadResponseClient(),
-        ):
-            result = await client.pair()
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_pair_two_devices_different_ltk(self):
-        from cryptography.hazmat.primitives.asymmetric.ec import (
-            SECP256R1,
-            generate_private_key,
-        )
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            PublicFormat,
-        )
-
-        results = []
-        for _ in range(2):
-            device_private = generate_private_key(SECP256R1())
-            device_pub_bytes = device_private.public_key().public_bytes(
-                Encoding.X962, PublicFormat.UncompressedPoint
-            )[1:]
-            fake_ble = FakePairingClient(device_pub_bytes)
-            client = SoloMiniClient(
-                address="AA:BB:CC:DD:EE:FF",
-                security=make_dummy_security(),
-            )
-            with patch(
-                "custom_components.onecontrol_ble.ble_client.BleakClient",
-                return_value=fake_ble,
-            ):
-                result = await client.pair()
-            assert result is not None
-            results.append(result.ltk)
-
-        assert results[0] != results[1]
-
-    @pytest.mark.asyncio
-    async def test_pair_connection_error_returns_none(self):
-        client = SoloMiniClient(
-            address="AA:BB:CC:DD:EE:FF",
-            security=make_dummy_security(),
-        )
-
-        async def fail(*args, **kwargs):
-            raise OSError("BLE error")
-
-        fake_ctx = MagicMock()
-        fake_ctx.__aenter__ = fail
-        fake_ctx.__aexit__ = AsyncMock(return_value=False)
-
-        with patch(
-            "custom_components.onecontrol_ble.ble_client.BleakClient",
-            return_value=fake_ctx,
-        ):
-            result = await client.pair()
-
-        assert result is None
+@pytest.mark.parametrize(("length", "parts"), [(18, 1), (19, 2), (32, 2), (66, 5)])
+def test_split_packet(length, parts):
+    payload = bytes(range(length))
+    packets = split_packet(build_tlv(payload))
+    assert len(packets) == parts
+    assert all(len(packet) <= 20 for packet in packets)
+    assert assemble_fragments(packets) == payload
