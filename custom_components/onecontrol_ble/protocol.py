@@ -15,6 +15,7 @@ RX_CHAR_UUID = "d973f2e2-b19e-11e2-9e96-0800200c9a66"
 CCM_TAG_LEN = 6
 # cmd (1) + status (1) + tag (6) + user id (2) + counter (4)
 MIN_RESPONSE_LEN = 14
+MAX_PAYLOAD_LEN = 18
 
 CMD_ACTION = 0x01
 CMD_USER = 0x07
@@ -103,8 +104,22 @@ def is_session_error(assembled: bytes) -> bool:
     return len(assembled) == 2 and assembled[1] in (STATUS_SESSION_EXPIRED, STATUS_NEED_PAIRING)
 
 
-def build_start_session(random_a: bytes) -> bytes:
-    return build_tlv(bytes([CMD_SECURITY, 0x02]) + random_a)
+def split_packet(packet: bytes) -> list[bytes]:
+    """Split a packet the device cannot take in one write, exactly like the app does."""
+    payload = packet[2:]
+    if len(payload) <= MAX_PAYLOAD_LEN:
+        return [packet]
+    size = MAX_PAYLOAD_LEN - 2
+    chunks = [payload[i : i + size] for i in range(0, len(payload), size)]
+    return [
+        bytes([0x40, len(chunk) + 2, len(chunks), index]) + chunk
+        for index, chunk in enumerate(chunks)
+    ]
+
+
+def pin_response(challenge: bytes, pin: str) -> bytes:
+    """Prove the knowledge of the device PIN."""
+    return hashlib.sha256(challenge[:8] + int(pin).to_bytes(4, "little")).digest()
 
 
 def parse_mitm_log(log_text: str) -> dict:

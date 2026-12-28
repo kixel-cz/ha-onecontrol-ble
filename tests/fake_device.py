@@ -9,20 +9,34 @@ the first user whose key authenticates a packet in it.
 
 from __future__ import annotations
 
+import hashlib
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
+
+from cryptography.hazmat.primitives.asymmetric.ec import (
+    ECDH,
+    SECP256R1,
+    EllipticCurvePublicKey,
+    generate_private_key,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from custom_components.onecontrol_ble.protocol import (
     CMD_SECURITY,
     CMD_USER,
     STATUS_NO_MORE_USERS,
+    STATUS_UNAUTHORIZED,
     STATUS_WRONG_CC,
     SecurityData,
+    assemble_fragments,
     build_command,
     build_tlv,
     decrypt_response,
     derive_session,
+    pin_response,
     response_cc,
+    split_packet,
 )
 
 NACK = bytes([0x00, 0x02, 0x01, 0xCE])
@@ -38,7 +52,7 @@ class FakeUser:
     counter: int = 0
     type: int = 1
     actions_mask: int = 0
-    name: str = ""
+    name: str = "NONAME"
 
     def record(self, uid: int) -> bytes:
         record = bytearray(22)
@@ -59,6 +73,8 @@ class FakeDevice:
         }
         self.app_user = self.users[security.user_id]
         self.max_users = 6
+        self.pin = "01234567"
+        self.pin_attempts = 0
         self.new_user_type = 1
         self.sessions_survive = True
         self.max_ahead: int | None = None  # NACK requests further ahead than this
@@ -68,6 +84,9 @@ class FakeDevice:
         self.written: list[bytes] = []
         self.connections = 0
         self._pending_random_a: bytes | None = None
+        self._pairing_ltk = b""
+        self._challenge = b""
+        self._fragments: list[bytes] = []
         self._notify: Callable | None = None
 
     @property
@@ -107,8 +126,15 @@ class FakeDevice:
         self._notify = callback
 
     async def write_gatt_char(self, uuid, data, response=True) -> None:
+        assert len(data) <= 20
         self.written.append(bytes(data))
-        for packet in self.process(bytes(data)):
+        self._fragments.append(bytes(data))
+        if data[0] >> 4 == 4 and len(self._fragments) < data[2]:
+            return
+        payload = assemble_fragments(self._fragments)
+        self._fragments = []
+        assert payload is not None
+        for packet in self.process(build_tlv(payload)):
             assert self._notify is not None
             self._notify(None, bytearray(packet))
 
@@ -116,8 +142,7 @@ class FakeDevice:
         request = packet[2:]
         cmd = request[0]
         if cmd == CMD_SECURITY:
-            self._pending_random_a = request[2:10]
-            return [build_tlv(bytes([CMD_SECURITY, 0x00]) + RANDOM_B)]
+            return split_packet(build_tlv(bytes([CMD_SECURITY]) + self._security(request[1:])))
 
         uid, sent_cc = int.from_bytes(request[-6:-4], "little"), response_cc(request)
         user = self.users.get(uid)
@@ -134,6 +159,33 @@ class FakeDevice:
         handler = self.handlers.get(cmd, lambda _: b"\x00\x00")
         result = handler(plaintext)
         return [] if result is None else self._respond(uid, cmd, result)
+
+    def _security(self, request: bytes) -> bytes:
+        """Pairing and sessions, see x2, w2 and q2.java in the app."""
+        operation, data = request[0], request[1:]
+        if operation == 0x01:
+            key = generate_private_key(SECP256R1())
+            peer = EllipticCurvePublicKey.from_encoded_point(SECP256R1(), b"\x04" + data)
+            self._pairing_ltk = hashlib.sha256(key.exchange(ECDH(), peer)).digest()[:16]
+            point = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+            return b"\x00" + point[1:]
+        if operation == 0x02:
+            self._pending_random_a = data
+            return b"\x00" + RANDOM_B
+        if operation == 0x03:
+            self._challenge = os.urandom(8)
+            return b"\x00" + self._challenge
+        assert operation == 0x04
+        self.pin_attempts += 1
+        if data != pin_response(self._challenge, self.pin):
+            return b"\x01"
+        if len(self.users) >= self.max_users:
+            return bytes([STATUS_UNAUTHORIZED])
+        assert self._pending_random_a
+        sid, key = derive_session(self._pairing_ltk, self._pending_random_a, RANDOM_B)
+        uid = max(self.users) + 1
+        self.users[uid] = FakeUser(self._pairing_ltk, key, sid)
+        return b"\x00" + uid.to_bytes(2, "little")
 
     def _authenticate(self, user: FakeUser, request: bytes) -> bytes | None:
         plaintext = decrypt_response(user.session_key, user.session_id, request)
@@ -169,10 +221,4 @@ class FakeDevice:
         user = self.users[uid]
         packet = build_command(user.session_key, user.session_id, user.counter, uid, cmd, plaintext)
         user.counter += 1
-        if len(packet) <= 20:
-            return [packet]
-        chunks = [packet[2:][i : i + 16] for i in range(0, len(packet) - 2, 16)]
-        return [
-            bytes([0x40, len(chunk) + 2, len(chunks), index]) + chunk
-            for index, chunk in enumerate(chunks)
-        ]
+        return split_packet(packet)

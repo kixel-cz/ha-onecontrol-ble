@@ -22,12 +22,9 @@ Local Home Assistant integration for **1Control SoloMini** garage door openers v
 
 ## Prerequisites
 
-To set up the integration you need to obtain security keys from the 1Control cloud **once**. The keys are permanent and do not change.
-
-**Two methods are available:**
-
-1. **mitmproxy** — capture the 1Control app communication (works with existing paired device)
-2. **ECDH pairing** — pair directly from HA (requires device in factory reset state)
+- A SoloMini already set up in the 1Control app, and its 8-digit PIN
+- A Bluetooth adapter or proxy in HA within range of the device
+- One free user slot in the device
 
 ---
 
@@ -45,9 +42,21 @@ Or manually:
 
 ---
 
-## Getting security keys
+## Configuration
 
-### Method 1: mitmproxy (existing device)
+1. HA discovers the device by itself. If not, open **Settings → Devices & Services → Add Integration** and search for **1Control SoloMini BLE**
+2. Choose **Pair with the device PIN**
+3. Enter the PIN and submit. Close the 1Control app meanwhile
+
+HA registers as a new user named `HA`, just like another phone would, and gets its own keys and packet counter. The app keeps working. The PIN is not stored.
+
+> **Note:** Check the PIN before you submit it. HA tries it only once, because the device may limit the number of attempts.
+
+> **Note:** PIN pairing was derived from the official app and tested only against a simulated device.
+
+### Alternative: keys captured from the app
+
+If pairing with the PIN does not work, HA can share the user of your phone. Capture its keys once:
 
 1. Install [mitmproxy](https://mitmproxy.org/) on your computer
 2. Configure your phone to use your computer as an HTTP/HTTPS proxy
@@ -56,28 +65,13 @@ Or manually:
 5. Open the 1Control app and trigger a gate open
 6. Stop mitmproxy
 
-You can then either:
-- **Paste the log directly** into the integration setup (keys extracted automatically), or
-- **Use the extraction script**:
+Then choose **Enter keys captured from the app** and paste the log, or extract the keys first:
 
 ```bash
 python3 tools/parse_mitm_log.py onecontrol.log
 ```
 
-### Method 2: ECDH pairing (factory reset device)
-
-If your device is in factory reset state (no existing pairing), the integration can pair directly without the 1Control app. Select **"Pair device"** during setup — the integration will perform ECDH key exchange over BLE and derive the LTK automatically.
-
----
-
-## Configuration
-
-1. **Settings → Devices & Services → Add Integration**
-2. Search for **1Control SoloMini BLE**
-3. **Step 1** — Select key entry method: mitmproxy log or pairing
-4. **Step 2** — Paste mitmproxy log (optional, for automatic key extraction)
-5. **Step 3** — Enter BLE address and security keys
-6. Click **Submit**
+Afterwards give HA [its own user](#own-user-for-home-assistant).
 
 ### Where do I find the BLE address?
 
@@ -188,7 +182,7 @@ To keep the counters close, HA does not start new sessions, stores the counter a
 
 ### Own user for Home Assistant
 
-HA can use a device user of its own. It then has its own counter, and nothing HA does affects the app.
+HA can use a device user of its own. It then has its own counter, and nothing HA does affects the app. If you set HA up with the PIN, it has one already; this section is for setups with keys captured from the app.
 
 1. Open **Developer Tools → Actions** and run `onecontrol_ble.create_own_user`. Stay clear of other use of the device meanwhile; the gate does not move.
 2. The integration adds a user named `HA`, starts a session for it, and checks that the session survives a reconnect and that the user may open the gate. Only then does it switch over. If any check fails, HA keeps using the current user and the action reports the reason.
@@ -197,8 +191,6 @@ HA can use a device user of its own. It then has its own counter, and nothing HA
 To return to the shared user, run `onecontrol_ble.use_app_user`. The `HA` user stays on the device and is reused next time.
 
 > **Note:** The user takes one of the device's user slots. Its key is stored in the HA configuration, like the keys entered during setup. If you delete the `HA` user in the app, run `use_app_user` first.
-
-> **Note:** This was derived from the official app and tested only against a simulated device.
 
 ---
 
@@ -266,11 +258,16 @@ Reverse-engineered from `it.onecontrol.apk` v2.6.4 and iOS btsnoop captures.
    Response: fragmented packets (type 4), assembled and decrypted
    Contains: serial, battery_raw, firmware version, device name, etc.
 
-8. PAIRING (factory reset device):
-   HA → device:  [00][42][90][01][phone_pubkey_64B]
-   device → HA:  [00][42][90][00][device_pubkey_64B]
-   LTK = SHA256(ECDH(phone_privkey, device_pubkey))[0:16]
-   curve: secp256r1
+8. PAIRING (adds a new admin user, all unencrypted, within one connection):
+   TX: [90][01][public_key 64B]     RX: [90][00][device_public_key 64B]
+   LTK = SHA256(ECDH(private_key, device_public_key))[0:16]
+   Session as in 1.
+   TX: [90][03]                     RX: [90][00][challenge 8B]
+   TX: [90][04][SHA256(challenge || PIN as uint32 LE)]
+   RX: [90][00][uid 2B]             status 08: no free user slot
+
+9. FRAGMENTS (payload over 18 bytes, both directions):
+   [40][len+2][count][index][data, up to 16B]
 ```
 
 ### Key APK source files

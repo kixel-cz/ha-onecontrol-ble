@@ -9,13 +9,25 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
+    async_ble_device_from_address,
     async_discovered_service_info,
 )
+from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
-from .protocol import parse_mitm_log
+from .ble_client import NoFreeSlotError, SoloMiniClient, WrongPinError
+from .own_user import PAIRED, async_name_own_user, security_to_data
+from .protocol import SecurityData, parse_mitm_log
 
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = "onecontrol_ble"
+PIN_LENGTH = 8
 SOLOMINI_SERVICE_UUID = "d973f2e0-b19e-11e2-9e96-0800200c9a66"
 
 
@@ -32,7 +44,8 @@ class OneControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
         self._discovered_address: str = ""
         self._discovered_name: str = "SoloMini"
         self._discovered_devices: dict[str, str] = {}
-        self._paired_ltk: str = ""
+        self._paired: SecurityData | None = None
+        self._paired_address: str = ""
 
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
@@ -68,21 +81,26 @@ class OneControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
             address = user_input["address"]
             if address == "manual":
                 return await self.async_step_keys()
-            await self.async_set_unique_id(address)
+            await self.async_set_unique_id(address, raise_on_progress=False)
             self._abort_if_unique_id_configured()
             self._discovered_address = address
             name = self._discovered_devices.get(address, "SoloMini")
             self._discovered_name = name.split(" (")[0]
             return await self.async_step_keys()
 
-        devices = dict(self._discovered_devices)
-        devices["manual"] = "Zadat ručně..."
+        options = [
+            SelectOptionDict(value=address, label=label)
+            for address, label in self._discovered_devices.items()
+        ]
+        options.append(SelectOptionDict(value="manual", label="Enter manually"))
 
         return self.async_show_form(
             step_id="pick_device",
             data_schema=vol.Schema(
                 {
-                    vol.Required("address"): vol.In(devices),
+                    vol.Required("address"): SelectSelector(
+                        SelectSelectorConfig(options=options, translation_key="device")
+                    ),
                 }
             ),
         )
@@ -90,74 +108,74 @@ class OneControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
     async def async_step_keys(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        if user_input is not None:
-            method = user_input.get("method", "mitm")
-            if method == "pair":
-                return await self.async_step_pair()
-            return await self.async_step_mitm()
+        return self.async_show_menu(step_id="keys", menu_options=["pin", "mitm"])
 
-        return self.async_show_form(
-            step_id="keys",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("method", default="mitm"): vol.In(
-                        {
-                            "mitm": "Mitmproxy log / ruční zadání",
-                            "pair": "Párovat zařízení (factory reset)",
-                        }
-                    ),
-                }
-            ),
-        )
-
-    async def async_step_pair(
+    async def async_step_pin(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
+        """Pair as a new user of the device, which needs nothing but its PIN."""
         errors: dict[str, str] = {}
-
         if user_input is not None:
-            address = user_input.get("address", self._discovered_address).upper().strip()
-            if not address:
-                errors["address"] = "address_required"
+            address = (self._discovered_address or user_input["address"]).upper().strip()
+            pin = user_input["pin"].strip()
+            if not (len(pin) == PIN_LENGTH and pin.isascii() and pin.isdigit()):
+                errors["pin"] = "invalid_pin"
             else:
-                try:
-                    from .ble_client import SoloMiniClient
-                    from .protocol import SecurityData
-
-                    dummy_sec = SecurityData(
-                        ltk=bytes(16),
-                        session_key=bytes(16),
-                        session_id=bytes(8),
+                await self.async_set_unique_id(address, raise_on_progress=False)
+                self._abort_if_unique_id_configured()
+                if error := await self._async_pair(address, pin):
+                    errors["pin" if error == "wrong_pin" else "base"] = error
+                else:
+                    assert self._paired is not None
+                    return self.async_create_entry(
+                        title=self._discovered_name,
+                        data={
+                            "address": address,
+                            "name": self._discovered_name,
+                            "action": 0,
+                            PAIRED: True,
+                            **security_to_data(self._paired),
+                        },
                     )
-                    client = SoloMiniClient(address=address, security=dummy_sec)
-                    result = await client.pair()  # type: ignore[attr-defined]
-                    if result is None:
-                        errors["base"] = "pairing_failed"
-                    else:
-                        self._paired_ltk = result.ltk.hex().upper()
-                        self._discovered_address = address
-                        self._parsed = {"ltk": self._paired_ltk}
-                        return await self.async_step_mitm()
-                except Exception as e:
-                    _LOGGER.error("Pairing failed: %s", e)
-                    errors["base"] = "pairing_failed"
 
-        default_address = self._discovered_address if self._discovered_address != "manual" else ""
-        return self.async_show_form(
-            step_id="pair",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("address", default=default_address): str,
-                }
-            ),
-            errors=errors,
-            description_placeholders={
-                "instructions": (
-                    "Ujistěte se, že je zařízení ve stavu factory reset "
-                    "(nespárované). Poté klikněte na Odeslat."
-                )
-            },
+        schema: dict[Any, Any] = {
+            vol.Required("pin"): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+        }
+        if not self._discovered_address:
+            address = (user_input or {}).get("address", "")
+            schema = {vol.Required("address", default=address): str, **schema}
+        return self.async_show_form(step_id="pin", data_schema=vol.Schema(schema), errors=errors)
+
+    async def _async_pair(self, address: str, pin: str) -> str | None:
+        """Pair and verify the new user; return an error key if it failed."""
+        ble_device = async_ble_device_from_address(self.hass, address, connectable=True)
+        if ble_device is None:
+            return "cannot_connect"
+        client = SoloMiniClient(
+            address, SecurityData(bytes(16), bytes(16), bytes(8)), ble_device=ble_device
         )
+        try:
+            if self._paired is None or self._paired_address != address:
+                self._paired = await client.pair(pin)
+                self._paired_address = address
+        except WrongPinError as e:
+            _LOGGER.error("Pairing failed: %s", e)
+            return "wrong_pin"
+        except NoFreeSlotError:
+            return "no_free_slot"
+        except Exception as e:
+            _LOGGER.error("Pairing failed: %s", e or type(e).__name__)
+            return "pairing_failed"
+
+        # From here on a retry must not pair again, it would take another user slot
+        client = client.for_user(self._paired)
+        try:
+            await client.verify_session()
+        except Exception as e:
+            _LOGGER.error("Verifying the new user failed: %s", e or type(e).__name__)
+            return "verification_failed"
+        await async_name_own_user(client)
+        return None
 
     async def async_step_mitm(
         self, user_input: dict[str, Any] | None = None
@@ -170,8 +188,6 @@ class OneControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                 parsed = parse_mitm_log(mitm_log)
                 if parsed.get("ltk") and parsed.get("session_key") and parsed.get("session_id"):
                     self._parsed = parsed
-                    if self._paired_ltk:
-                        self._parsed["ltk"] = self._paired_ltk
                 else:
                     errors["mitm_log"] = "parse_failed"
             if not errors:

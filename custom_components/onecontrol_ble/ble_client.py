@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 from collections.abc import AsyncIterator, Callable
@@ -15,6 +16,13 @@ from bleak_retry_connector import (
     BleakClientWithServiceCache,
     establish_connection,
 )
+from cryptography.hazmat.primitives.asymmetric.ec import (
+    ECDH,
+    SECP256R1,
+    EllipticCurvePublicKey,
+    generate_private_key,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from .protocol import (
     CMD_ACTION,
@@ -33,19 +41,22 @@ from .protocol import (
     SecurityData,
     assemble_fragments,
     build_command,
-    build_start_session,
+    build_tlv,
     decrypt_response,
     derive_session,
     is_session_error,
     parse_system_info,
     parse_user,
+    pin_response,
     response_cc,
+    split_packet,
 )
 
 _LOGGER = logging.getLogger(__name__)
 CONNECT_TIMEOUT = 20.0
 CONNECT_SETTLE_TIME = 0.3
 RESPONSE_TIMEOUT = 8.0
+PIN_TIMEOUT = 30.0  # the app waits this long for the confirmation, too
 FRAGMENT_TIMEOUT = 2.0
 MAX_SYNC_ATTEMPTS = 3
 
@@ -56,6 +67,14 @@ class ProtocolError(Exception):
 
 class SessionRejectedError(ProtocolError):
     """The device does not accept our session (NACK), even after a counter resync."""
+
+
+class NoFreeSlotError(ProtocolError):
+    """The device cannot store another user."""
+
+
+class WrongPinError(ProtocolError):
+    """The device refused the PIN."""
 
 
 def _set_mtu(client: BleakClient) -> None:
@@ -84,7 +103,8 @@ class _Connection:
     async def send(self, packet: bytes) -> None:
         while not self._queue.empty():
             self._queue.get_nowait()
-        await self._client.write_gatt_char(TX_CHAR_UUID, packet, response=True)
+        for part in split_packet(packet):
+            await self._client.write_gatt_char(TX_CHAR_UUID, part, response=True)
         self.delivered = True
 
     async def receive(self, cmd: int, timeout: float) -> bytes:
@@ -347,61 +367,62 @@ class SoloMiniClient:
             return None
         return data[0] if data else 0
 
-    async def pair(self) -> SecurityData | None:
-        import hashlib
+    async def pair(self, pin: str) -> SecurityData:
+        """Register a new admin user using the PIN, like the app does on another phone.
 
-        from cryptography.hazmat.primitives.asymmetric.ec import (
-            ECDH,
-            SECP256R1,
-            EllipticCurvePublicNumbers,
-            generate_private_key,
+        A PIN is never tried twice: it is unknown whether the device limits the attempts.
+        """
+        private_key = generate_private_key(SECP256R1())
+        public_key = private_key.public_key().public_bytes(
+            Encoding.X962, PublicFormat.UncompressedPoint
         )
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            PublicFormat,
-        )
-
+        user: SecurityData | None = None
         try:
-            private_key = generate_private_key(SECP256R1())
-            public_key = private_key.public_key()
-            pub_bytes = public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)[1:]
-
-            q: asyncio.Queue[bytes] = asyncio.Queue()
-            client = await self._get_client()
-            async with client:
-                _set_mtu(client)
-                await client.start_notify(RX_CHAR_UUID, lambda _, d: q.put_nowait(bytes(d)))
-                await asyncio.sleep(0.2)
-
-                pkt = bytes([0x00, 0x42, 0x90, 0x01]) + pub_bytes
-                _LOGGER.debug("TX StartPairing (%dB): %s", len(pkt), pkt.hex())
-                await client.write_gatt_char(TX_CHAR_UUID, pkt, response=True)
-
-                resp = await asyncio.wait_for(q.get(), timeout=10.0)
-                _LOGGER.debug("RX StartPairing (%dB): %s", len(resp), resp.hex())
-
-                if len(resp) < 66 or resp[2] != 0x90:
-                    _LOGGER.error("Unexpected pairing response: %s", resp.hex())
-                    return None
-
-                device_pub_bytes = resp[4:68]
-                x = int.from_bytes(device_pub_bytes[:32], "big")
-                y = int.from_bytes(device_pub_bytes[32:], "big")
-                device_pub = EllipticCurvePublicNumbers(x, y, SECP256R1()).public_key()
-
-                shared = private_key.exchange(ECDH(), device_pub)
+            async with self._connect() as conn:
+                device_key = await self._security_request(conn, 0x01, public_key[1:], 64)
+                shared = private_key.exchange(
+                    ECDH(),
+                    EllipticCurvePublicKey.from_encoded_point(SECP256R1(), b"\x04" + device_key),
+                )
                 ltk = hashlib.sha256(shared).digest()[:16]
-                _LOGGER.info("Pairing complete, LTK=%s", ltk.hex())
+                session_id, session_key = await self._new_session(conn, ltk)
+                challenge = await self._security_request(conn, 0x03, b"", 8)
 
-                return SecurityData(
+                await conn.send(
+                    build_tlv(bytes([CMD_SECURITY, 0x04]) + pin_response(challenge, pin))
+                )
+                response = await conn.receive(CMD_SECURITY, PIN_TIMEOUT)
+                if len(response) > 1 and response[1] == STATUS_UNAUTHORIZED:
+                    raise NoFreeSlotError("the device has no free user slot")
+                if len(response) < 4 or response[1] != STATUS_OK:
+                    raise WrongPinError(f"the device refused the PIN: {response.hex()}")
+                user = SecurityData(
                     ltk=ltk,
-                    session_key=bytes(16),
-                    session_id=bytes(8),
-                    user_id=0,
+                    session_key=session_key,
+                    session_id=session_id,
+                    user_id=int.from_bytes(response[2:4], "little"),
                 )
         except Exception as e:
-            _LOGGER.error("Pairing failed: %s", e)
-            return None
+            # The slot is taken by now, so a failed disconnect must not lose the key
+            if user is None:
+                raise
+            _LOGGER.debug("Disconnecting failed: %s", e)
+        assert user is not None
+        return user
+
+    async def _security_request(
+        self, conn: _Connection, operation: int, data: bytes, length: int
+    ) -> bytes:
+        """Run an unencrypted request and return the given number of response bytes."""
+        await conn.send(build_tlv(bytes([CMD_SECURITY, operation]) + data))
+        response = await conn.receive(CMD_SECURITY, RESPONSE_TIMEOUT)
+        if len(response) < length + 2 or response[1] != STATUS_OK:
+            raise ProtocolError(f"security request {operation} failed: {response[:2].hex()}")
+        return response[2 : length + 2]
+
+    async def _new_session(self, conn: _Connection, ltk: bytes) -> tuple[bytes, bytes]:
+        random_a = os.urandom(8)
+        return derive_session(ltk, random_a, await self._security_request(conn, 0x02, random_a, 8))
 
     async def start_scanner(self, action: int = 0) -> bool:
         return (
@@ -455,14 +476,14 @@ class SoloMiniClient:
             pos += 2
         return users
 
-    async def create_user(self, name: str) -> SecurityData:
+    async def create_user(self) -> SecurityData:
         """Add a user and return its key; it has no session yet."""
         user: SecurityData | None = None
         try:
             async with self._connect() as conn:
                 result = await self._request(conn, CMD_USER, bytes([0x0C]))
                 if result[0] == STATUS_NO_MORE_USERS:
-                    raise ProtocolError("the device has no free user slot")
+                    raise NoFreeSlotError("the device has no free user slot")
                 if result[0] != STATUS_OK or len(result) < 19:
                     raise ProtocolError(f"adding a user failed with status 0x{result[0]:02x}")
                 user = SecurityData(
@@ -471,12 +492,11 @@ class SoloMiniClient:
                     session_id=bytes(8),
                     user_id=int.from_bytes(result[1:3], "little"),
                 )
-                await self._request(conn, CMD_USER, self._user_name_payload(user.user_id, name))
         except Exception as e:
-            # The device never reveals the key again, so a later failure must not lose it
+            # The device never reveals the key again, so a failed disconnect must not lose it
             if user is None:
                 raise
-            _LOGGER.warning("Failed to name the new user: %s", e or type(e).__name__)
+            _LOGGER.debug("Disconnecting failed: %s", e)
         assert user is not None
         return user
 
@@ -484,14 +504,13 @@ class SoloMiniClient:
         """Start a session for this user and verify that it outlives the connection."""
         sec = self.security
         async with self._connect() as conn:
-            random_a = os.urandom(8)
-            await conn.send(build_start_session(random_a))
-            response = await conn.receive(CMD_SECURITY, RESPONSE_TIMEOUT)
-            if len(response) < 10 or response[1] != STATUS_OK:
-                raise ProtocolError(f"starting a session failed: {response.hex()}")
-            sec.session_id, sec.session_key = derive_session(sec.ltk, random_a, response[2:10])
+            sec.session_id, sec.session_key = await self._new_session(conn, sec.ltk)
             sec.last_cc = 0
             await self._verify_session(conn)
+        await self.verify_session()
+
+    async def verify_session(self) -> None:
+        """Check over a new connection that the device accepts the session."""
         async with self._connect() as conn:
             await self._verify_session(conn)
 
@@ -516,8 +535,5 @@ class SoloMiniClient:
         return result is not None
 
     async def set_user_name(self, uid: int, name: str) -> bool:
-        return await self._command(CMD_USER, self._user_name_payload(uid, name)) is not None
-
-    @staticmethod
-    def _user_name_payload(uid: int, name: str) -> bytes:
-        return bytes([0x04, uid & 0xFF, (uid >> 8) & 0xFF]) + name.encode("utf-8")[:4]
+        plaintext = bytes([0x04, uid & 0xFF, (uid >> 8) & 0xFF]) + name.encode("utf-8")[:4]
+        return await self._command(CMD_USER, plaintext) is not None

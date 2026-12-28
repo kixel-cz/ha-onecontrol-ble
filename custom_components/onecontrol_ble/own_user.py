@@ -22,6 +22,8 @@ _LOGGER = logging.getLogger(__name__)
 APP_USER = "app_user"
 OWN_USER = "own_user"
 OWN_USER_NAME = "HA"
+UNNAMED = ("", "NONAME")
+PAIRED = "paired_with_pin"
 USER_TYPE_ADMIN = 1
 
 
@@ -49,12 +51,13 @@ async def async_create_own_user(
     hass: HomeAssistant, entry: ConfigEntry, client: SoloMiniClient
 ) -> None:
     """Create a user for Home Assistant, verify it and switch to it."""
-    if APP_USER in entry.data:
+    if APP_USER in entry.data or entry.data.get(PAIRED):
         raise HomeAssistantError("Home Assistant already uses its own user")
     try:
         user = await _find_or_create_user(hass, entry, client)
         own_client = client.for_user(user)
         await own_client.start_session()
+        await async_name_own_user(own_client)
         _store_own_user(hass, entry, user)
         # Also proves that the session of the app still works
         await _check_permissions(client, user.user_id)
@@ -84,15 +87,21 @@ async def _find_or_create_user(
         if users is None:
             raise ProtocolError("cannot read the users of the device")
         if any(
-            user["uid"] == stored["user_id"] and user["name"] in (OWN_USER_NAME, "")
+            user["uid"] == stored["user_id"] and user["name"] in (OWN_USER_NAME, *UNNAMED)
             for user in users
         ):
             return security_from_data(stored)
-    user = await client.create_user(OWN_USER_NAME)
+    user = await client.create_user()
     # Store the key right away, the device never reveals it again
     _store_own_user(hass, entry, user)
     _LOGGER.info("Created device user %d for Home Assistant", user.user_id)
     return user
+
+
+async def async_name_own_user(client: SoloMiniClient) -> None:
+    """Name the user of the client; the name only helps to recognize it in the app."""
+    if not await client.set_user_name(client.security.user_id, OWN_USER_NAME):
+        _LOGGER.warning("Device user %d could not be named", client.security.user_id)
 
 
 def _store_own_user(hass: HomeAssistant, entry: ConfigEntry, user: SecurityData) -> None:

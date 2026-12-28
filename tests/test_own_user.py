@@ -168,3 +168,17 @@ async def test_never_connects_twice_at_once(hass, entry, client, device):
 async def test_delete_that_needs_the_pin_is_a_failure(client, device):
     device.handlers[CMD_USER] = lambda _: b"\x00" + bytes(8)
     assert await client.delete_user(1) is False
+
+
+async def test_refused_name_does_not_prevent_reuse(hass, entry, client, device, caplog):
+    original = FakeDevice.handle_user_command
+    device.handlers[CMD_USER] = lambda pt: b"\x01" if pt[0] == 0x04 else original(device, pt)
+    await async_create_own_user(hass, entry, client)
+    assert device.users[1].name == "NONAME"
+    assert "could not be named" in caplog.text
+
+    await async_use_app_user(hass, entry, client)
+    device.handlers[CMD_USER] = device.handle_user_command
+    await async_create_own_user(hass, entry, client)
+    assert len(device.users) == 2
+    assert device.users[1].name == "HA"
